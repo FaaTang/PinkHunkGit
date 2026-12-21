@@ -61,8 +61,32 @@ export class GitLogViewProvider implements vscode.WebviewViewProvider, vscode.Di
 		this.disposables.forEach((d) => d.dispose());
 	}
 
+	private async focusView(): Promise<void> {
+		try {
+			await vscode.commands.executeCommand('workbench.view.extension.copyIdeaGitUiPanel');
+		} catch {
+			// Ignore and try the view focus command directly below.
+		}
+		try {
+			await vscode.commands.executeCommand('copyIdeaGitUi.gitLogView.focus');
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			if (/not found/i.test(msg)) {
+				const action = await vscode.window.showWarningMessage(
+					'Pink Hunk Git: Git Log panel needs a window reload after upgrading the extension.',
+					'Reload Window'
+				);
+				if (action === 'Reload Window') {
+					await vscode.commands.executeCommand('workbench.action.reloadWindow');
+				}
+				return;
+			}
+			throw err;
+		}
+	}
+
 	async reveal(): Promise<void> {
-		await vscode.commands.executeCommand('copyIdeaGitUi.gitLogView.focus');
+		await this.focusView();
 	}
 
 	async revealForRepo(repoRoot?: string, options?: { toggle?: boolean }): Promise<void> {
@@ -75,7 +99,7 @@ export class GitLogViewProvider implements vscode.WebviewViewProvider, vscode.Di
 			this.selectedBranch = '__ALL__';
 			this.selectedHash = undefined;
 		}
-		await vscode.commands.executeCommand('copyIdeaGitUi.gitLogView.focus');
+		await this.focusView();
 		if (this.view) {
 			await this.loadFullState();
 		}
@@ -89,7 +113,7 @@ export class GitLogViewProvider implements vscode.WebviewViewProvider, vscode.Di
 		this.date = 'all';
 		this.pathFilter = filePath.replace(/\\/g, '/');
 		this.selectedHash = undefined;
-		await vscode.commands.executeCommand('copyIdeaGitUi.gitLogView.focus');
+		await this.focusView();
 		if (this.view) {
 			await this.loadFullState();
 		}
