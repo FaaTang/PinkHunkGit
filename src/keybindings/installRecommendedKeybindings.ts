@@ -11,6 +11,8 @@ const RECOMMENDED_BINDINGS: KeybindingEntry[] = [
 	{ key: 'ctrl+k', command: 'copyIdeaGitUi.openCommit', mac: 'cmd+k' },
 	{ key: 'ctrl+shift+k', command: 'copyIdeaGitUi.openPush', mac: 'cmd+shift+k' },
 	{ key: 'ctrl+shift+k', command: '-editor.action.deleteLines' },
+	{ key: 'ctrl+shift+`', command: 'copyIdeaGitUi.openBranches', mac: 'cmd+shift+`' },
+	{ key: 'alt+9', command: 'copyIdeaGitUi.openGitLog', mac: 'cmd+9' },
 	{ key: 'ctrl+t', command: 'copyIdeaGitUi.updateAllRepositories', mac: 'cmd+t' },
 	{ key: 'ctrl+d', command: 'copyIdeaGitUi.showDiff', mac: 'cmd+d', when: SHOW_DIFF_WHEN },
 	{ key: 'f4', command: 'copyIdeaGitUi.openFile', when: 'copyIdeaGitUi.hasSelection' },
@@ -43,7 +45,7 @@ export async function installRecommendedKeybindings(
 	context: vscode.ExtensionContext
 ): Promise<{ ok: true } | { ok: false; error: string }> {
 	try {
-		const keybindingsPath = getUserKeybindingsPath();
+		const keybindingsPath = getUserKeybindingsPath(context);
 		await fs.mkdir(path.dirname(keybindingsPath), { recursive: true });
 
 		let existing: KeybindingEntry[] = [];
@@ -94,9 +96,27 @@ export async function installRecommendedKeybindings(
 
 type KeybindingEntry = { key: string; command: string; mac?: string; when?: string };
 
-function getUserKeybindingsPath(): string {
+function getUserKeybindingsPath(context: vscode.ExtensionContext): string {
+	const globalStoragePath = context.globalStorageUri?.fsPath;
+	if (globalStoragePath) {
+		const storageParent = path.dirname(globalStoragePath);
+		if (path.basename(storageParent).toLowerCase() === 'globalstorage') {
+			return path.resolve(globalStoragePath, '..', '..', 'keybindings.json');
+		}
+	}
 	const appData = process.env.APPDATA || path.join(process.env.HOME || '', 'Library', 'Application Support');
-	const folder = vscode.env.appName.toLowerCase().includes('cursor') ? 'Cursor' : 'Code';
+	const appName = vscode.env.appName.toLowerCase();
+	const folder = appName.includes('cursor')
+		? 'Cursor'
+		: appName.includes('antigravity')
+			? 'Antigravity'
+			: appName.includes('windsurf')
+				? 'Windsurf'
+				: appName.includes('trae')
+					? 'Trae'
+					: appName.includes('vscodium')
+						? 'VSCodium'
+						: 'Code';
 	return path.join(appData, folder, 'User', 'keybindings.json');
 }
 

@@ -142,7 +142,15 @@ export type HostToWebview =
 	| { type: 'showAskPush'; payload: AskPushPayload }
 	| { type: 'closePushDialog' }
 	| { type: 'showRollbackDialog'; payload: RollbackDialogPayload }
-	| { type: 'showUpdateAllDialog'; payload: { repos: Array<{ rootPath: string; name: string; checked: boolean }> } }
+	| {
+			type: 'showUpdateAllDialog';
+			payload: {
+				repos: Array<{ rootPath: string; name: string; checked: boolean }>;
+				mode?: SyncMode;
+				autoStash?: boolean;
+			};
+	  }
+	| { type: 'lastCommitMessage'; message: string }
 	| { type: 'updateAllSubmit' }
 	| {
 			type: 'showFastPushCommitDialog';
@@ -200,15 +208,21 @@ export type WebviewToHost =
 	| {
 			type: 'commit';
 			message: string;
+			amend?: boolean;
 			checkedChanges?: Array<{ repoRoot: string; path: string }>;
 			unversionedPaths?: Array<{ repoRoot: string; path: string }>;
 	  }
 	| {
 			type: 'commitAndPush';
 			message: string;
+			amend?: boolean;
 			checkedChanges?: Array<{ repoRoot: string; path: string }>;
 			unversionedPaths?: Array<{ repoRoot: string; path: string }>;
 	  }
+	| { type: 'getLastCommitMessage'; repoRoot?: string }
+	| { type: 'copyPath'; repoRoot: string; path: string; relative?: boolean }
+	| { type: 'showFileHistory'; repoRoot: string; path: string }
+	| { type: 'ignoreFiles'; repoRoot: string; paths: string[] }
 	| {
 			type: 'fastPush';
 			message?: string;
@@ -243,7 +257,13 @@ export type WebviewToHost =
 	| { type: 'askPushConfirm'; repoRoot?: string; pushTags?: boolean }
 	| { type: 'askPushCancel' }
 	| { type: 'pushDialogCancel' }
-	| { type: 'updateAllConfirm'; repoRoots: string[]; selections?: Array<{ rootPath: string; checked: boolean }> }
+	| {
+			type: 'updateAllConfirm';
+			repoRoots: string[];
+			selections?: Array<{ rootPath: string; checked: boolean }>;
+			mode?: SyncMode;
+			autoStash?: boolean;
+	  }
 	| { type: 'updateAllCancel' }
 	| {
 			type: 'updateAllSelectionChanged';
@@ -258,6 +278,7 @@ export type WebviewToHost =
 			unversionedPaths?: Array<{ repoRoot: string; path: string }>;
 	  }
 	| { type: 'loadCommitLog'; repoRoot: string }
+	| { type: 'openGitLog'; repoRoot?: string; toggle?: boolean }
 	| { type: 'openCommitChanges'; repoRoot: string; hash: string }
 	| { type: 'copyCommitHash'; hash: string }
 	| { type: 'copyCommitMessage'; repoRoot: string; hash: string; text?: string };

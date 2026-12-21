@@ -40,6 +40,10 @@ import {
 	withTemporaryCommitLanguageRule,
 } from '../commitMessage/generateCommitMessage';
 import { peelLeadingVersionDatePrefix } from '../commitMessage/prefixTemplate';
+import {
+	generateCommitMessageWithOpenAiApi,
+	getOpenAiCompatibleConfig,
+} from '../commitMessage/openAiCommit';
 
 const MAX_DIFF_BYTES = 1_000_000;
 
@@ -80,6 +84,19 @@ export type CloneTask = {
 export type GitProxyStatus = {
 	currentProxy?: string;
 	usingSessionProxy: boolean;
+};
+
+export type WorkspaceRepoMeta = {
+	rootPath: string;
+	name: string;
+	branch?: string;
+	detached: boolean;
+	commit?: string;
+	upstream?: string;
+	ahead: number;
+	behind: number;
+	conflictCount: number;
+	isActive: boolean;
 };
 
 export class GitService implements vscode.Disposable {
@@ -1035,6 +1052,99 @@ export class GitService implements vscode.Disposable {
 		}));
 	}
 
+	getWorkspaceRepositoriesMeta(): WorkspaceRepoMeta[] {
+		this.ensureActiveRepository();
+		return this.listWorkspaceRepositories().map((repo) => {
+			const root = repo.rootUri.fsPath;
+			const head = repo.state.HEAD;
+			return {
+				rootPath: root,
+				name: this.repoDisplayName(root),
+				branch: head?.name,
+				detached: !head?.name,
+				commit: head?.commit,
+				upstream: head?.upstream ? `${head.upstream.remote}/${head.upstream.name}` : undefined,
+				ahead: head?.ahead ?? 0,
+				behind: head?.behind ?? 0,
+				conflictCount: repo.state.mergeChanges.length,
+				isActive: !!this.activeRepoRoot && pathsEqual(root, this.activeRepoRoot),
+			};
+		});
+	}
+
+	async refreshRepositoriesNow(repoRoots?: string[]): Promise<void> {
+		let repositories = this.listWorkspaceRepositories();
+		if (repoRoots?.length) {
+			const wanted = new Set(repoRoots.map((root) => root.replace(/\\/g, '/').toLowerCase()));
+			repositories = repositories.filter((repo) =>
+				wanted.has(repo.rootUri.fsPath.replace(/\\/g, '/').toLowerCase())
+			);
+		}
+		for (const repo of repositories) {
+			await this.statusRepository(repo);
+		}
+		this._onDidChange.fire();
+	}
+
+	getGitExecutable(): string {
+		return this.gitExecutable;
+	}
+
+	toGitUriForRef(fsPath: string, ref: string): vscode.Uri | undefined {
+		return this.api?.toGitUri(vscode.Uri.file(fsPath), ref);
+	}
+
+	async execGitCommand(
+		cwd: string,
+		args: string[],
+		env?: NodeJS.ProcessEnv
+	): Promise<{ stdout: string; stderr: string }> {
+		const runArgs = this.withSessionProxyArgs(args);
+		const command = formatGitShellCommand(runArgs);
+		logGitStart(cwd, command);
+		const started = Date.now();
+		try {
+			const result = await execFile(this.gitExecutable, runArgs, {
+				cwd,
+				maxBuffer: 10 * 1024 * 1024,
+				env: env ? { ...process.env, ...env } : process.env,
+			});
+			const stdout = bufferToString(result.stdout);
+			const stderr = bufferToString(result.stderr);
+			const output = combineGitOutput(stdout, stderr);
+			logGitOk(Date.now() - started, output);
+			return { stdout, stderr };
+		} catch (err) {
+			const e = err as { stderr?: string | Buffer; stdout?: string | Buffer; message?: string };
+			const stderr = bufferToString(e.stderr).trim();
+			const stdout = bufferToString(e.stdout).trim();
+			const output = combineGitOutput(stdout, stderr);
+			logGitFail(err, Date.now() - started, output);
+			const gitMessage = stderr || stdout || e.message || String(err);
+			throw new Error(gitMessage);
+		}
+	}
+
+	async execGitCommandWithRetry(
+		cwd: string,
+		args: string[],
+		env?: NodeJS.ProcessEnv
+	): Promise<{ stdout: string; stderr: string }> {
+		const maxAttempts = 6;
+		for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+			try {
+				return await this.execGitCommand(cwd, args, env);
+			} catch (err) {
+				const message = err instanceof Error ? err.message : String(err);
+				if (!isIndexLockError(message) || attempt === maxAttempts) {
+					throw err;
+				}
+				await sleep(40 * attempt);
+			}
+		}
+		throw new Error('Git command failed after index.lock retries.');
+	}
+
 	/**
 	 * Repositories that belong to the current workspace folders.
 	 * vscode.git also opens linked worktrees outside the workspace (e.g. Cursor
@@ -1060,7 +1170,8 @@ export class GitService implements vscode.Disposable {
 
 	async pullAllRepositories(
 		onProgress?: (repository: string, index: number, total: number) => void,
-		repoRoots?: string[]
+		repoRoots?: string[],
+		options?: { mode?: SyncMode; autoStash?: boolean }
 	): Promise<PullAllResult> {
 		if (!this.api) {
 			throw new Error('VS Code Git extension is not available.');
@@ -1081,15 +1192,50 @@ export class GitService implements vscode.Disposable {
 			);
 		}
 
+		const mode: SyncMode = options?.mode ?? 'merge';
+		const autoStash = !!options?.autoStash;
 		const result: PullAllResult = { succeeded: [], failed: [] };
 		for (const [index, repo] of repositories.entries()) {
-			const name = this.repoDisplayName(repo.rootUri.fsPath);
+			const root = repo.rootUri.fsPath;
+			const name = this.repoDisplayName(root);
 			onProgress?.(name, index + 1, repositories.length);
+			let stashed = false;
 			try {
-				await this.runGitApi(repo, 'pull', '', () => repo.pull());
+				if (autoStash) {
+					const stashRes = await this.execGitCommandWithRetry(root, [
+						'stash',
+						'push',
+						'-u',
+						'-m',
+						'PinkHunkGit Auto-stash before Update',
+					]);
+					stashed = !/No local changes to save/i.test(`${stashRes.stdout}\n${stashRes.stderr}`);
+				}
+
+				if (mode === 'rebase') {
+					await this.runGitApi(repo, 'pull --rebase', '', () =>
+						this.execGit(root, ['pull', '--rebase'])
+					);
+				} else if (options?.mode === 'merge') {
+					await this.runGitApi(repo, 'pull --no-rebase', '', () =>
+						this.execGit(root, ['pull', '--no-rebase'])
+					);
+				} else {
+					await this.runGitApi(repo, 'pull', '', () => repo.pull());
+				}
+
+				if (stashed) {
+					stashed = false;
+					await this.execGitCommandWithRetry(root, ['stash', 'pop']);
+				}
+
 				await this.runGitApi(repo, 'status', '', () => repo.status().catch(() => undefined));
 				result.succeeded.push(name);
 			} catch (err) {
+				if (stashed) {
+					await this.execGitCommandWithRetry(root, ['stash', 'pop']).catch(() => undefined);
+				}
+				await this.runGitApi(repo, 'status', '', () => repo.status().catch(() => undefined));
 				result.failed.push({ repository: name, error: formatGitError(err) });
 			}
 		}
@@ -2001,10 +2147,12 @@ export class GitService implements vscode.Disposable {
 	async commitSelection(
 		message: string,
 		checkedChanges: Array<{ repoRoot: string; path: string }>,
-		unversionedPaths?: Array<{ repoRoot: string; path: string }>
+		unversionedPaths?: Array<{ repoRoot: string; path: string }>,
+		options?: { amend?: boolean }
 	): Promise<CommitRepoResult[]> {
+		const amend = !!options?.amend;
 		const all = [...checkedChanges, ...(unversionedPaths ?? [])];
-		if (!all.length) {
+		if (!all.length && !amend) {
 			throw new Error('No files selected for commit.');
 		}
 		const trimmed = message.trim();
@@ -2012,7 +2160,16 @@ export class GitService implements vscode.Disposable {
 			throw new Error('Commit message cannot be empty.');
 		}
 
-		const grouped = this.groupSelectedPathsByRepo(all);
+		// When amending with no checked files, target active repo (or first workspace repo).
+		const grouped = all.length
+			? this.groupSelectedPathsByRepo(all)
+			: (() => {
+					const active = this.getActiveRepository() ?? this.listWorkspaceRepositories()[0];
+					return active ? [{ repo: active, relativePaths: [] as string[] }] : [];
+				})();
+		if (!grouped.length) {
+			throw new Error('No Git repository found to amend.');
+		}
 		const committed: CommitRepoResult[] = [];
 		const errors: string[] = [];
 		const perRepoMessage = parseMultiRepoCommitMessage(trimmed);
@@ -2025,12 +2182,14 @@ export class GitService implements vscode.Disposable {
 				pathsEqual(entry.repoRoot, root)
 			);
 			try {
-				await this.applyCommitSelection(entries, {
-					forcePaths,
-					restrictToRoots: [root],
-				});
+				if (entries.length) {
+					await this.applyCommitSelection(entries, {
+						forcePaths,
+						restrictToRoots: [root],
+					});
+				}
 				const repoMessage = (perRepoMessage.get(normalizePathKey(root)) || trimmed).trim();
-				await this.commitOneRepo(group.repo, name, repoMessage);
+				await this.commitOneRepo(group.repo, name, repoMessage, { amend });
 				committed.push({
 					name,
 					rootPath: root,
@@ -2051,6 +2210,53 @@ export class GitService implements vscode.Disposable {
 			);
 		}
 		return committed;
+	}
+
+	async getLastCommitMessage(repoRoot?: string): Promise<string> {
+		const repo = repoRoot ? this.requireRepoByRoot(repoRoot) : this.getActiveRepository();
+		if (!repo) {
+			return '';
+		}
+		try {
+			const { stdout } = await this.execGitCommand(repo.rootUri.fsPath, [
+				'log',
+				'-1',
+				'--format=%B',
+			]);
+			return stdout.trim();
+		} catch {
+			return '';
+		}
+	}
+
+	async addPathsToGitignore(repoRoot: string, relativePaths: string[]): Promise<number> {
+		const normalized = relativePaths
+			.map((p) => p.replace(/\\/g, '/').replace(/^\/+/, '').trim())
+			.filter(Boolean);
+		if (!normalized.length) {
+			return 0;
+		}
+		const gitignorePath = path.join(repoRoot, '.gitignore');
+		let existing = '';
+		try {
+			existing = await fs.readFile(gitignorePath, 'utf8');
+		} catch {
+			existing = '';
+		}
+		const existingLines = new Set(
+			existing
+				.split(/\r?\n/)
+				.map((l) => l.trim().replace(/\\/g, '/'))
+				.filter(Boolean)
+		);
+		const toAdd = normalized.filter((p) => !existingLines.has(p) && !existingLines.has(`/${p}`));
+		if (!toAdd.length) {
+			return 0;
+		}
+		const prefix = existing.length > 0 && !existing.endsWith('\n') ? '\n' : '';
+		await fs.writeFile(gitignorePath, `${existing}${prefix}${toAdd.join('\n')}\n`, 'utf8');
+		await this.refreshRepositoriesNow([repoRoot]);
+		return toAdd.length;
 	}
 
 	/** Checked paths whose working tree still differs from the index (add did not stick). */
@@ -2312,6 +2518,23 @@ export class GitService implements vscode.Disposable {
 		relativePaths: string[],
 		customPrompt = ''
 	): Promise<string> {
+		const openAiConfig = getOpenAiCompatibleConfig();
+		if (openAiConfig) {
+			logExtension(`AI commit: invoking OpenAI-compatible API (${openAiConfig.model})`);
+			const viaApi = await generateCommitMessageWithOpenAiApi(
+				openAiConfig,
+				repo,
+				relativePaths,
+				customPrompt
+			);
+			return await this.ensureLocaleCommitMessage(
+				repo,
+				viaApi.trim(),
+				relativePaths,
+				customPrompt
+			);
+		}
+
 		try {
 			const viaLm = await generateCommitMessageWithLanguageModel(
 				repo,
@@ -2396,25 +2619,56 @@ export class GitService implements vscode.Disposable {
 		const commandId = await this.resolveGenerateCommitMessageCommand();
 		if (!commandId) {
 			throw new Error(
-				'Generate Commit Message requires Cursor, or GitHub Copilot in VS Code.'
+				'No AI commit-message generator found in this IDE (checked vscode.lm and registered generate-commit commands).'
 			);
 		}
+
+		logExtension(`AI commit: invoking SCM command "${commandId}"`);
 
 		const previous = repo.inputBox.value;
 		const sentinel = `__pink_hunk_git_generating_${Date.now()}__`;
 		repo.inputBox.value = sentinel;
 
+		const pullBackTimers: Array<ReturnType<typeof setTimeout>> = [];
+		const schedulePullBack = () => {
+			for (const delayMs of [150, 450]) {
+				const timer = setTimeout(() => {
+					void vscode.commands.executeCommand('workbench.view.extension.copyIdeaGitUi');
+				}, delayMs);
+				pullBackTimers.push(timer);
+			}
+		};
+
 		try {
-			await vscode.commands.executeCommand(commandId, repo.rootUri);
+			schedulePullBack();
+			try {
+				await vscode.commands.executeCommand(commandId, repo.rootUri);
+			} catch (firstErr) {
+				// Some IDE commands take zero arguments instead of a repo Uri.
+				await vscode.commands.executeCommand(commandId);
+				if (repo.inputBox.value === sentinel) {
+					logExtension(
+						`AI commit: "${commandId}" ran with 0 args after Uri error: ${
+							firstErr instanceof Error ? firstErr.message : String(firstErr)
+						}`
+					);
+				}
+			}
 		} catch (err) {
 			if (repo.inputBox.value === sentinel) {
 				repo.inputBox.value = previous;
 			}
 			const detail = err instanceof Error ? err.message : String(err);
-			throw new Error(`Failed to generate commit message: ${detail}`);
+			throw new Error(`Failed to generate commit message (${commandId}): ${detail}`);
 		}
 
 		const generated = await this.waitForGeneratedCommitMessage(repo, sentinel, previous);
+		for (const timer of pullBackTimers) {
+			clearTimeout(timer);
+		}
+		// Some IDEs (e.g. Antigravity) switch the sidebar to built-in Source Control
+		// when running their commit-message generator — switch right back.
+		void vscode.commands.executeCommand('workbench.view.extension.copyIdeaGitUi');
 		if (!generated.trim()) {
 			throw new Error('No commit message was generated. Ensure there are staged changes.');
 		}
@@ -2427,26 +2681,84 @@ export class GitService implements vscode.Disposable {
 
 	private async resolveGenerateCommitMessageCommand(): Promise<string | undefined> {
 		const commands = await vscode.commands.getCommands(true);
-		const cursorCmd = 'cursor.generateGitCommitMessage';
-		const copilotCmd = 'github.copilot.git.generateCommitMessage';
-		if (commands.includes(cursorCmd)) {
-			return cursorCmd;
+		const commandSet = new Set(commands);
+
+		const knownCommands = [
+			'cursor.generateGitCommitMessage',
+			'github.copilot.git.generateCommitMessage',
+			'antigravity.generateCommitMessage',
+			'antigravity.git.generateCommitMessage',
+			'windsurf.generateGitCommitMessage',
+			'codeium.generateGitCommitMessage',
+			'trae.generateGitCommitMessage',
+		];
+		for (const cmd of knownCommands) {
+			if (commandSet.has(cmd)) {
+				return cmd;
+			}
 		}
-		if (commands.includes(copilotCmd)) {
-			return copilotCmd;
+
+		// Dynamic auto-discovery for any VS Code-based IDE exposing a commit-message command.
+		const excludedTokens = [
+			'copyideagitui',
+			'pinkhunkgit',
+			'cancel',
+			'stop',
+			'abort',
+			'settings',
+			'prompt',
+			'toggle',
+			'open',
+			'show',
+			'copy',
+		];
+		const candidates = commands.filter((cmd) => {
+			const lower = cmd.toLowerCase();
+			if (!lower.includes('generate') || !lower.includes('commit')) {
+				return false;
+			}
+			return !excludedTokens.some((tok) => lower.includes(tok));
+		});
+
+		if (candidates.length) {
+			candidates.sort((a, b) => {
+				const score = (id: string) => {
+					const l = id.toLowerCase();
+					let s = 0;
+					if (l.includes('message')) {
+						s += 4;
+					}
+					if (l.includes('git')) {
+						s += 2;
+					}
+					if (l.includes('scm')) {
+						s += 1;
+					}
+					return s;
+				};
+				return score(b) - score(a);
+			});
+			logExtension(
+				`AI commit: auto-discovered candidate command(s): ${candidates.join(', ')}`
+			);
+			return candidates[0];
 		}
+
 		return undefined;
 	}
 
 	/**
 	 * Whether AI commit-message generation can run in this environment.
-	 * Needs a vscode.lm chat model, or Cursor / GitHub Copilot generate-commit command.
+	 * Needs a vscode.lm chat model, or any known/auto-discovered IDE generate-commit command.
 	 */
 	async getCommitMessageGeneratorAvailability(): Promise<{
 		available: boolean;
 		reason?: string;
-		provider?: 'language-model' | 'cursor' | 'copilot';
+		provider?: 'openai-compatible' | 'language-model' | 'cursor' | 'copilot' | 'scm-command';
 	}> {
+		if (getOpenAiCompatibleConfig()) {
+			return { available: true, provider: 'openai-compatible' };
+		}
 		if (typeof vscode.lm?.selectChatModels === 'function') {
 			try {
 				const models = await Promise.resolve(vscode.lm.selectChatModels());
@@ -2465,11 +2777,14 @@ export class GitService implements vscode.Disposable {
 		if (commandId === 'github.copilot.git.generateCommitMessage') {
 			return { available: true, provider: 'copilot' };
 		}
+		if (commandId) {
+			return { available: true, provider: 'scm-command' };
+		}
 
 		return {
 			available: false,
 			reason:
-				'Auto-generate commit requires Cursor (generate commit command) or GitHub Copilot in VS Code.',
+				'Auto-generate commit requires a vscode.lm chat model or an IDE generate-commit-message command (e.g. Cursor, Antigravity, GitHub Copilot, Windsurf).',
 		};
 	}
 
@@ -2477,7 +2792,7 @@ export class GitService implements vscode.Disposable {
 		repo: Repository,
 		sentinel: string,
 		previous: string,
-		timeoutMs = 800
+		timeoutMs = 15_000
 	): Promise<string> {
 		const started = Date.now();
 		while (Date.now() - started < timeoutMs) {
@@ -2616,15 +2931,21 @@ export class GitService implements vscode.Disposable {
 		return committed;
 	}
 
-	private async commitOneRepo(repo: Repository, name: string, message: string): Promise<void> {
+	private async commitOneRepo(
+		repo: Repository,
+		name: string,
+		message: string,
+		options?: { amend?: boolean }
+	): Promise<void> {
+		const amend = !!options?.amend;
 		await this.runGitApi(repo, 'status', '', () => repo.status().catch(() => undefined));
 		const snap = this.buildSnapshotForRepo(repo);
-		if (!snap.ok || !snap.staged.length) {
+		if (!amend && (!snap.ok || !snap.staged.length)) {
 			throw new Error(`No staged files to commit in ${name}.`);
 		}
-		const detail = `message="${this.summarizeCommitMessage(message)}"`;
-		await this.runGitApi(repo, 'commit', detail, () =>
-			repo.commit(message, { postCommitCommand: null })
+		const detail = `${amend ? '[amend] ' : ''}message="${this.summarizeCommitMessage(message)}"`;
+		await this.runGitApi(repo, amend ? 'commit --amend' : 'commit', detail, () =>
+			repo.commit(message, { amend, postCommitCommand: null })
 		);
 	}
 
@@ -2632,39 +2953,75 @@ export class GitService implements vscode.Disposable {
 		return this.commitAllStaged(message);
 	}
 
-	async push(repoRoot?: string, options?: { pushTags?: boolean }): Promise<void> {
+	async push(
+		repoRoot?: string,
+		options?: { pushTags?: boolean; tagsMode?: 'none' | 'all' | 'current'; forceWithLease?: boolean }
+	): Promise<void> {
 		const repo = repoRoot ? this.requireRepoByRoot(repoRoot) : this.requireActiveRepo();
 		// Keep the rejected repo pinned so Merge / Rebase / retry Push stay on the same repo.
 		this.setActiveRepository(repo.rootUri.fsPath);
 		const pushDetail = this.describePush(repo);
-		const pushTags = !!options?.pushTags;
+		const tagsMode: 'none' | 'all' | 'current' =
+			options?.tagsMode ?? (options?.pushTags ? 'all' : 'none');
+		const forceWithLease = !!options?.forceWithLease;
 		const ahead = repo.state.HEAD?.ahead ?? 0;
 
 		try {
-			if (ahead === 0) {
-				if (pushTags) {
+			if (ahead === 0 && !forceWithLease) {
+				if (tagsMode === 'all') {
 					await this.pushAllTags(repo.rootUri.fsPath);
+					return;
+				}
+				if (tagsMode === 'current') {
+					await this.runGitApi(repo, 'push (--follow-tags)', pushDetail, () =>
+						this.execGit(repo.rootUri.fsPath, ['push', '--follow-tags'])
+					);
 					return;
 				}
 				await this.runGitApi(repo, 'push', pushDetail, () => repo.push());
 				return;
 			}
 
-			if (pushTags && this.canPushBranchWithTags(repo)) {
+			if (forceWithLease && this.canPushBranchWithTags(repo)) {
 				const head = repo.state.HEAD!;
 				const remote = head.upstream!.remote;
 				const branch = head.name!;
 				const upstreamBranch = head.upstream!.name;
+				const args = ['push', '--force-with-lease', remote, branch];
+				if (tagsMode === 'all') {
+					args.push('--tags');
+				} else if (tagsMode === 'current') {
+					args.push('--follow-tags');
+				}
 				await this.runGitApi(
 					repo,
-					'push (with tags)',
-					`${branch} -> ${remote}/${upstreamBranch} + tags`,
-					() => this.execGit(repo.rootUri.fsPath, ['push', remote, branch, '--tags'])
+					'push (--force-with-lease)',
+					`${branch} -> ${remote}/${upstreamBranch}`,
+					() => this.execGit(repo.rootUri.fsPath, args)
+				);
+				return;
+			}
+
+			if (tagsMode !== 'none' && this.canPushBranchWithTags(repo)) {
+				const head = repo.state.HEAD!;
+				const remote = head.upstream!.remote;
+				const branch = head.name!;
+				const upstreamBranch = head.upstream!.name;
+				const tagFlag = tagsMode === 'all' ? '--tags' : '--follow-tags';
+				await this.runGitApi(
+					repo,
+					`push (${tagFlag})`,
+					`${branch} -> ${remote}/${upstreamBranch} ${tagFlag}`,
+					() => this.execGit(repo.rootUri.fsPath, ['push', remote, branch, tagFlag])
 				);
 			} else {
 				await this.runGitApi(repo, 'push', pushDetail, () => repo.push());
-				if (pushTags) {
+				if (tagsMode === 'all') {
 					await this.pushAllTags(repo.rootUri.fsPath);
+				} else if (tagsMode === 'current') {
+					await this.runGitApi(repo, 'push (--follow-tags)', pushDetail, () =>
+						this.execGit(repo.rootUri.fsPath, ['push', '--follow-tags'])
+					);
 				}
 			}
 		} catch (err) {

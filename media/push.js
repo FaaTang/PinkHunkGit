@@ -23,6 +23,8 @@
   const altLeftPane = document.getElementById('altLeftPane');
   const altRightPane = document.getElementById('altRightPane');
   const pushTagsCheckbox = document.getElementById('pushTagsCheckbox');
+  const pushTagsModeSelect = document.getElementById('pushTagsModeSelect');
+  const forceWithLeaseCheckbox = document.getElementById('forceWithLeaseCheckbox');
   const pushTagsOption = document.getElementById('pushTagsOption');
   const footerLeft = document.getElementById('footerLeft');
   const newTagBtn = document.getElementById('newTagBtn');
@@ -87,6 +89,12 @@
     if (pushTagsCheckbox) {
       pushTagsCheckbox.disabled = !!busy;
     }
+    if (pushTagsModeSelect) {
+      pushTagsModeSelect.disabled = !!busy;
+    }
+    if (forceWithLeaseCheckbox) {
+      forceWithLeaseCheckbox.disabled = !!busy;
+    }
     if (loadingOverlay) {
       loadingOverlay.classList.toggle('hidden', !busy);
     }
@@ -143,6 +151,17 @@
 
   function isPushTagsChecked() {
     return !!(pushTagsCheckbox && pushTagsCheckbox.checked);
+  }
+
+  function getPushTagsMode() {
+    if (!isPushTagsChecked()) {
+      return 'none';
+    }
+    return pushTagsModeSelect && pushTagsModeSelect.value === 'current' ? 'current' : 'all';
+  }
+
+  function isForceWithLeaseChecked() {
+    return !!(forceWithLeaseCheckbox && forceWithLeaseCheckbox.checked);
   }
 
   function applyPushTagsPreference() {
@@ -1602,7 +1621,12 @@
   }
   pushBtn.addEventListener('click', () => {
     if (modalState === 'askPush') {
-      post({ type: 'askPushConfirm', repoRoot: pushRepoRoot || undefined, pushTags: isPushTagsChecked() });
+      post({
+        type: 'askPushConfirm',
+        repoRoot: pushRepoRoot || undefined,
+        pushTags: isPushTagsChecked(),
+        tagsMode: getPushTagsMode(),
+      });
       return;
     }
     const roots = getCheckedRepoRoots();
@@ -1610,11 +1634,17 @@
       showFooterError('Select at least one branch to push.');
       return;
     }
-    if (!canPushSelection()) {
+    if (!canPushSelection() && !isForceWithLeaseChecked()) {
       showFooterError('No commits to push. Check Push tags to push tags only.');
       return;
     }
-    post({ type: 'push', repoRoots: roots, pushTags: isPushTagsChecked() });
+    post({
+      type: 'push',
+      repoRoots: roots,
+      pushTags: isPushTagsChecked(),
+      tagsMode: getPushTagsMode(),
+      forceWithLease: isForceWithLeaseChecked(),
+    });
   });
   mergeBtn.addEventListener('click', () => {
     if (modalState === 'rejected') {

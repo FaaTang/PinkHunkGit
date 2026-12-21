@@ -379,17 +379,32 @@ export class PushDialogProvider implements vscode.Disposable {
 						});
 					}
 					break;
-				case 'push':
+				case 'push': {
+					const tagsMode = msg.tagsMode ?? (msg.pushTags ? 'all' : 'none');
+					const forceWithLease = !!msg.forceWithLease;
+					if (forceWithLease) {
+						const choice = await vscode.window.showWarningMessage(
+							`Force push (--force-with-lease) ${msg.repoRoots.length} repository(ies)? Remote commits not in your local branch may be overwritten.`,
+							{ modal: true },
+							'Force Push'
+						);
+						if (choice !== 'Force Push') {
+							return;
+						}
+					}
 					this.lockSelectionRoots(msg.repoRoots);
 					await this.withBusy(async () => {
-						await this.runPushMany(msg.repoRoots, !!msg.pushTags);
-					}, 'Pushing…');
+						await this.runPushMany(msg.repoRoots, tagsMode !== 'none', tagsMode, forceWithLease);
+					}, forceWithLease ? 'Force pushing…' : 'Pushing…');
 					break;
-				case 'askPushConfirm':
+				}
+				case 'askPushConfirm': {
+					const tagsMode = msg.tagsMode ?? (msg.pushTags ? 'all' : 'none');
 					await this.withBusy(async () => {
-						await this.resumeAfterAskPush(msg.repoRoot, !!msg.pushTags);
+						await this.resumeAfterAskPush(msg.repoRoot, tagsMode !== 'none', tagsMode);
 					}, 'Pushing…');
 					break;
+				}
 				case 'pushSyncPreview':
 					await this.runSyncPreview(msg.mode, msg.repoRoot);
 					break;
@@ -474,14 +489,20 @@ export class PushDialogProvider implements vscode.Disposable {
 		}
 	}
 
-	private async runPushMany(repoRoots?: string[], pushTags = false): Promise<void> {
+	private async runPushMany(
+		repoRoots?: string[],
+		pushTags = false,
+		tagsMode?: 'none' | 'all' | 'current',
+		forceWithLease = false
+	): Promise<void> {
 		const roots: Array<string | undefined> =
 			repoRoots?.length
 				? repoRoots
 				: this.pendingPushRoots?.length
 					? [...this.pendingPushRoots]
 					: [undefined];
-		this.pendingPushTags = pushTags;
+		const resolvedTagsMode = tagsMode ?? (pushTags ? 'all' : 'none');
+		this.pendingPushTags = resolvedTagsMode !== 'none';
 		this.resumeAutoMerge = false;
 		this.lockSelectionRoots(roots);
 
@@ -491,7 +512,12 @@ export class PushDialogProvider implements vscode.Disposable {
 			// Do not touch selectionRepoRoots — checkmarks stay as when Push was clicked.
 			this.pendingPushRoots = remaining.length ? remaining : undefined;
 
-			const pushed = await this.runPush(roots[i], pushTags);
+			const pushed = await this.runPush(
+				roots[i],
+				resolvedTagsMode !== 'none',
+				resolvedTagsMode,
+				forceWithLease
+			);
 			if (!pushed) {
 				return;
 			}
@@ -506,13 +532,18 @@ export class PushDialogProvider implements vscode.Disposable {
 	 * After conflict Continue succeeds, Ask Push only names the conflicted repo.
 	 * Push it first, then resume any remaining sibling roots from the original batch.
 	 */
-	private async resumeAfterAskPush(repoRoot: string | undefined, pushTags: boolean): Promise<void> {
-		const tags = pushTags || this.pendingPushTags;
+	private async resumeAfterAskPush(
+		repoRoot: string | undefined,
+		pushTags: boolean,
+		tagsMode?: 'none' | 'all' | 'current'
+	): Promise<void> {
+		const resolvedTagsMode = tagsMode ?? (pushTags || this.pendingPushTags ? 'all' : 'none');
+		const tags = resolvedTagsMode !== 'none';
 		const remaining = this.pendingPushRoots?.length ? [...this.pendingPushRoots] : [];
 		const auto = this.resumeAutoMerge;
 
 		if (repoRoot) {
-			const pushed = await this.runPush(repoRoot, tags);
+			const pushed = await this.runPush(repoRoot, tags, resolvedTagsMode);
 			if (!pushed) {
 				// Keep remaining siblings for a later resume after this repo is fixed again.
 				this.pendingPushRoots = remaining.length ? remaining : undefined;
@@ -534,10 +565,15 @@ export class PushDialogProvider implements vscode.Disposable {
 			return;
 		}
 
-		await this.runPushMany(remaining, tags);
+		await this.runPushMany(remaining, tags, resolvedTagsMode);
 	}
 
-	private async runPush(repoRoot?: string, pushTags = false): Promise<boolean> {
+	private async runPush(
+		repoRoot?: string,
+		pushTags = false,
+		tagsMode?: 'none' | 'all' | 'current',
+		forceWithLease = false
+	): Promise<boolean> {
 		const workspace = this.git.getWorkspaceSnapshot();
 		const snap = repoRoot
 			? workspace.repositories.find((r) => this.sameRoot(r.rootPath, repoRoot))
@@ -545,14 +581,25 @@ export class PushDialogProvider implements vscode.Disposable {
 		const label = snap?.name ?? 'repository';
 		const upstream = snap?.upstream;
 		const ahead = snap?.ahead ?? 0;
+		const resolvedTagsMode = tagsMode ?? (pushTags ? 'all' : 'none');
 		try {
-			await this.git.push(repoRoot, { pushTags });
-			if (ahead === 0 && pushTags) {
+			await this.git.push(repoRoot, {
+				pushTags: resolvedTagsMode !== 'none',
+				tagsMode: resolvedTagsMode,
+				forceWithLease,
+			});
+			if (ahead === 0 && resolvedTagsMode !== 'none' && !forceWithLease) {
 				showTimedInfoMessage(`Pushed tags for ${label}.`);
 			} else {
-				const tagsNote = pushTags ? ' (with tags)' : '';
+				const tagsNote =
+					resolvedTagsMode === 'all'
+						? ' (all tags)'
+						: resolvedTagsMode === 'current'
+							? ' (current tags)'
+							: '';
+				const forceNote = forceWithLease ? ' [force-with-lease]' : '';
 				showTimedInfoMessage(
-					`Pushed ${label}${upstream ? ` → ${upstream}` : ''}${tagsNote}.`
+					`Pushed ${label}${upstream ? ` → ${upstream}` : ''}${tagsNote}${forceNote}.`
 				);
 			}
 			return true;
@@ -846,7 +893,24 @@ export class PushDialogProvider implements vscode.Disposable {
 		}
 
 		this.resumeBatchMerge = false;
-		await this.showAskPushForBatch([...this.batchMergePushRoots]);
+		await this.pushBatchAfterCleanMerge([...this.batchMergePushRoots]);
+	}
+
+	private async pushBatchAfterCleanMerge(roots: string[]): Promise<void> {
+		const unique = roots.filter(
+			(root, index, all) => all.findIndex((item) => this.sameRoot(item, root)) === index
+		);
+		if (!unique.length) {
+			this.resumeBatchMerge = false;
+			this.batchMergePushRoots = [];
+			await this.sendState();
+			return;
+		}
+		this.resumeBatchMerge = false;
+		this.batchMergePushRoots = [];
+		this.conflictContext = undefined;
+		this.post({ type: 'busy', busy: true, message: 'Pushing…' });
+		await this.runPushMany(unique, this.pendingPushTags);
 	}
 
 	private rememberBatchMergedRoot(repoRoot?: string): void {
@@ -948,11 +1012,16 @@ export class PushDialogProvider implements vscode.Disposable {
 				await this.processBatchMergeQueue(remaining);
 				return;
 			}
-			await this.showAskPushForBatch([...this.batchMergePushRoots]);
+			await this.pushBatchAfterCleanMerge([...this.batchMergePushRoots]);
 			return;
 		}
 
 		const modeLabel = result.mode === 'merge' ? 'Merge' : 'Rebase';
+		if (result.mode === 'merge' && resolvedRoot) {
+			this.post({ type: 'busy', busy: true, message: 'Pushing…' });
+			await this.resumeAfterAskPush(resolvedRoot, this.pendingPushTags);
+			return;
+		}
 		this.dialogPhase = 'alt';
 		this.post({
 			type: 'showAskPush',
@@ -1055,7 +1124,14 @@ export class PushDialogProvider implements vscode.Disposable {
           <label id="pushTagsOption" class="push-tags" for="pushTagsCheckbox">
             <input id="pushTagsCheckbox" type="checkbox" />
             <span>Push tags:</span>
-            <span>All</span>
+            <select id="pushTagsModeSelect" title="Tag push strategy">
+              <option value="all" selected>All</option>
+              <option value="current">Current</option>
+            </select>
+          </label>
+          <label id="forceWithLeaseOption" class="push-tags" for="forceWithLeaseCheckbox" title="Push with --force-with-lease (requires confirmation)">
+            <input id="forceWithLeaseCheckbox" type="checkbox" />
+            <span>Force with lease</span>
           </label>
           <button id="newTagBtn" type="button">New tag</button>
         </div>

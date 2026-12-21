@@ -44,14 +44,18 @@ npm run package
 
 - 左侧独立 Commit 面板（Activity Bar）
 - Changes / Unversioned Files 分组（仿 IDEA）；默认按仓库收起（分组展开）；Unversioned / Ignored 在仓库无文件时不显示该仓库；仅列出落在当前工作区文件夹内的仓库（隐藏 Cursor Agent 等挂在工作区外的 linked worktree）；全部展开 / 全部收起作用于当前选中的分组、仓库或文件夹，未选中时二次确认后作用于全部
-- 勾选纳入提交；右键 Diff / 回滚 / 打开文件 / 定位资源管理器
+- 勾选纳入提交；右键 Diff / 回滚（支持多选勾选确认弹窗）/ 打开文件 / 定位资源管理器 / Show History / Copy Path / Copy Relative Path / Ignore File；支持 `Amend` 勾选框自动回填上一次提交信息
 - Commit / Commit and Push；多仓库切换
 - 仓库行仅显示三维信息：仓库名 + 颜色图标、已勾选/总文件数、分支（仿 IDEA）
-- Push 弹窗（`Ctrl+Shift+K`）：默认勾选仍有未 push commit 的仓库；Commit and Push 之后仍只勾选对应仓库；被拒后点一次 Merge，在无冲突时自动合并当前及后续仓库并进入 Push 确认（Rebase 仍先预览）
+- Push 弹窗（`Ctrl+Shift+K`）：默认勾选仍有未 push commit 的仓库；Commit and Push 之后仍只勾选对应仓库；支持 `Push tags`（`All` / `Current`）与 `--force-with-lease`（二次确认）；被拒后点一次 Merge，在无冲突且无需手动处理时自动合并当前及后续仓库并直接 Push（Rebase 仍先预览）
 - Fast Push（Commit and Push ▾ 下拉）：可选 AI 生成说明 → 提交 → 可选自动 `v*` tag 递增 → 可选推送并自动合并
-- AI 生成提交信息：按系统/提示词强制**简体中文**标题与 bullet；可配置可选前缀与强制生成提示词（Workspace / Global，支持 Clear Global）。勾选 Force generation prompt 后，提示词会注入生成流程，并在生成后由代码强制落实；`yyyyMMdd` / `YYYYMMDD` 按本机当天展开（如 `vyyyyMMdd#000` → `v20260812#000`）。会拒绝空泛的「更新 N 个文件」类标题，回退时按 staged diffs 概括具体改动
+- AI 生成提交信息：支持可选 **OpenAI 兼容 API**（设置 `copyIdeaGitUi.ai.baseUrl` / `apiKey` / `model`，账号级 Settings Sync 自动同步，静默生成零跳转），未配置时自动回退到 `vscode.lm` 或宿主命令。按系统/提示词强制**简体中文**标题与 bullet；可配置可选前缀与强制生成提示词（Workspace / Global，支持 Clear Global）。勾选 Force generation prompt 后，提示词会注入生成流程，并在生成后由代码强制落实；`yyyyMMdd` / `YYYYMMDD` 按本机当天展开（如 `vyyyyMMdd#000` → `v20260812#000`）。会拒绝空泛的「更新 N 个文件」类标题，回退时按 staged diffs 概括具体改动
 - 软独占 Git（默认开）：在工作区关闭内置 `git.autofetch` / `git.autorefresh`，降低 `index.lock` 冲突，同时保持 `vscode.git` 启用以供本插件 API。可在设置 **Pink Hunk Git: Soft Exclusive Git** 或命令 **Toggle Soft Exclusive Git** 开关。Commit 面板可见时，除文件监视外还会约每 1.5 秒刷新当前仓库状态，避免本地改动延迟出现。另外会在软件启动后立即静默 fetch 一次 upstream，随后约每 3 分钟静默 fetch 各仓库的 upstream（与 VS Code 默认 `git.autofetchPeriod` 相同），以保持远程跟踪最新。还会监视 `.git/HEAD`、`index` 与 `refs`，因此 IDEA 等外部客户端提交后会自动跟上，无需手动刷新
+- 默认左右并排 Diff（默认开）：安装后首次启用自动将全局 `diffEditor.renderSideBySide` 设为 `true`，与 IDEA 一样左旧右新并排对比（可在设置 **Pink Hunk Git: Force Side By Side Diff** 开关）
 - Clone Repository 对话框（仿 IDEA）：粘贴 HTTPS/SSH URL、选择目录后执行 `git clone`
+- Branches 分支管理（仿 IDEA，`` Ctrl+Shift+` `` / 右下角状态栏）：多级 QuickPick 键盘流（Recent / Local / Remote），支持多仓库同步切分支（Synchronous Branch Control）、Smart Checkout（自动 Stash & Pop）、新建 / 切换 / 切换并变基 / 与当前分支对比 Diff / Merge / Rebase / 重命名 / 删除 / Fetch All
+- Conflicts 冲突弹窗（仿 IDEA）：自动检测多仓库 Merge / Rebase / Cherry-Pick / Revert 冲突，支持 `Accept Yours` / `Accept Theirs` / `Merge...`（直达内置可视化 3-Way Merge Editor）/ 可选 `External Tool...`（`git config merge.tool`）与 `Continue` / `Abort`，并提供状态栏告警与 Commit 面板标题栏快捷入口
+- 底部三栏 Git Log 面板（`Alt+9` / `Cmd+9`，仿 IDEA）：可拖拽列宽的左栏 Branches 树 + 中栏彩色 SVG DAG 提交图（支持全文/正则、作者、日期、路径过滤与分页加载）+ 右栏变更文件列表（双击或 `Ctrl+D` 看 Diff）与 Commit 详情；右键支持 Cherry-Pick / Revert（冲突自动拉起 Conflicts 面板）/ Reset（Soft/Mixed/Hard）/ New Branch / New Tag / Compare with Local / Copy Hash
 - 一次拉取并更新当前工作区内的所有 Git 仓库
 - 快捷键安装按钮（写入用户 `keybindings.json`）
 
@@ -81,7 +85,7 @@ npm run package
 
 运行 **Pink Hunk Git: Update All Git Repositories**（`Ctrl+T` / `Cmd+T`，或 Commit 面板标题栏同步按钮）可选择要拉取的 Git 仓库：
 
-1. 第一次按下弹出仓库列表（默认全选；勾选状态按工作区记住）
+1. 第一次按下弹出仓库列表（默认全选；勾选状态、Merge/Rebase 更新策略与 Auto-stash 选项按工作区记住）
 2. 再按一次 `Ctrl+T` / `Cmd+T`，或点击 **Pull**，即可拉取当前勾选的仓库
 
 更新过程中会显示当前仓库和总体进度。某个仓库更新失败时，插件会继续更新其余仓库，
@@ -94,6 +98,8 @@ npm run package
 |--------|------|
 | `Ctrl+K` | 打开 / 聚焦 Commit 面板 |
 | `Ctrl+Shift+K` | Push 弹窗 |
+| `` Ctrl+Shift+` `` | Branches 分支管理弹窗（支持多仓同步） |
+| `Alt+9` | 打开底部三栏 Git Log 面板 |
 | `Ctrl+Enter` | Commit（Commit 面板聚焦时） |
 | `Ctrl+Shift+Enter` | Commit and Push（Commit 面板聚焦时） |
 | `Ctrl+Alt+K` | Fast Push |

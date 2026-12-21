@@ -116,10 +116,12 @@ export type PushHostToWebview =
 	| { type: 'commitDetails'; payload: PushCommitDetails }
 	| { type: 'close' };
 
+export type PushTagsMode = 'none' | 'all' | 'current';
+
 export type PushWebviewToHost =
 	| { type: 'ready' }
 	| { type: 'cancel' }
-	| { type: 'push'; repoRoots: string[]; pushTags?: boolean }
+	| { type: 'push'; repoRoots: string[]; pushTags?: boolean; tagsMode?: PushTagsMode; forceWithLease?: boolean }
 	| { type: 'pushSyncPreview'; mode: SyncMode; repoRoot?: string }
 	| { type: 'pushSyncConfirm'; mode: SyncMode; repoRoot?: string }
 	| { type: 'pushSync'; mode: SyncMode; repoRoot?: string }
@@ -129,7 +131,7 @@ export type PushWebviewToHost =
 	| { type: 'syncContinue'; repoRoot?: string }
 	| { type: 'openConflict'; path: string; repoRoot?: string }
 	| { type: 'resolveConflict'; path: string; side: 'yours' | 'theirs'; mode: SyncMode; repoRoot?: string }
-	| { type: 'askPushConfirm'; repoRoot?: string; pushTags?: boolean }
+	| { type: 'askPushConfirm'; repoRoot?: string; pushTags?: boolean; tagsMode?: PushTagsMode; forceWithLease?: boolean }
 	| { type: 'askPushCancel' }
 	| {
 			type: 'createTag';

@@ -73,8 +73,10 @@
   const rollbackModal = document.getElementById('rollbackModal');
   const rollbackTitle = document.getElementById('rollbackTitle');
   const rollbackSummary = document.getElementById('rollbackSummary');
+  const rollbackFileList = document.getElementById('rollbackFileList');
   const rollbackCancelBtn = document.getElementById('rollbackCancel');
   const rollbackConfirmBtn = document.getElementById('rollbackConfirm');
+  const amendCheckbox = document.getElementById('amendCheckbox');
   const expandCollapseAllModal = document.getElementById('expandCollapseAllModal');
   const expandCollapseAllTitle = document.getElementById('expandCollapseAllTitle');
   const expandCollapseAllSummary = document.getElementById('expandCollapseAllSummary');
@@ -86,9 +88,12 @@
   const updateAllModal = document.getElementById('updateAllModal');
   const updateAllSummary = document.getElementById('updateAllSummary');
   const updateAllRepoList = document.getElementById('updateAllRepoList');
+  const updateAllModeSelect = document.getElementById('updateAllModeSelect');
+  const updateAllAutoStashChk = document.getElementById('updateAllAutoStashChk');
   const updateAllHint = document.getElementById('updateAllHint');
   const updateAllCancel = document.getElementById('updateAllCancel');
   const updateAllConfirmBtn = document.getElementById('updateAllConfirm');
+  let draftBeforeAmend = '';
   const contextMenu = document.getElementById('contextMenu');
   const commitLogPane = document.getElementById('commitLogPane');
   const commitLogToggle = document.getElementById('commitLogToggle');
@@ -976,29 +981,20 @@
     }
   }
 
-  function setCommitLogExpanded(expanded) {
+  function setCommitLogExpanded(_expanded) {
     if (!commitLogPane || !commitLogToggle) {
       return;
     }
-    commitLogExpanded = !!expanded;
-    commitLogPane.classList.toggle('collapsed', !commitLogExpanded);
-    commitLogToggle.textContent = commitLogExpanded ? '▾' : '▸';
-    commitLogToggle.setAttribute('aria-expanded', commitLogExpanded ? 'true' : 'false');
-    saveWebviewState({ commitLogExpanded });
-    if (!commitLogExpanded) {
-      hideCommitLogTip(true);
-    }
-    if (commitLogExpanded) {
-      const root = commitLogRepoRoot || activeRepoRoot();
-      if (root) {
-        commitLogRepoRoot = root;
-        populateCommitLogRepoSelect();
-        // Reuse cached DOM when the same repo tip is still fresh — avoids git log + re-render lag.
-        if (!isCommitLogFresh(root)) {
-          requestCommitLog(root);
-        }
-      }
-    }
+    commitLogExpanded = false;
+    commitLogPane.classList.add('collapsed');
+    commitLogToggle.textContent = '↗';
+    commitLogToggle.setAttribute('aria-expanded', 'false');
+    hideCommitLogTip(true);
+  }
+
+  function openUnifiedGitLog(toggle) {
+    const root = commitLogRepoRoot || activeRepoRoot();
+    post({ type: 'openGitLog', repoRoot: root || undefined, toggle: !!toggle });
   }
 
   function setCommitFormExpanded(expanded) {
@@ -2554,6 +2550,56 @@
     });
     contextMenu.appendChild(reveal);
 
+    if (targets.length === 1) {
+      const target = targets[0];
+      const showHistory = document.createElement('button');
+      showHistory.type = 'button';
+      showHistory.textContent = 'Show History';
+      showHistory.addEventListener('click', () => {
+        hideContextMenu();
+        post({ type: 'showFileHistory', repoRoot: target.repoRoot, path: target.path });
+      });
+      contextMenu.appendChild(showHistory);
+
+      const copyPath = document.createElement('button');
+      copyPath.type = 'button';
+      copyPath.textContent = 'Copy Path';
+      copyPath.addEventListener('click', () => {
+        hideContextMenu();
+        post({ type: 'copyPath', repoRoot: target.repoRoot, path: target.path, relative: false });
+      });
+      contextMenu.appendChild(copyPath);
+
+      const copyRelPath = document.createElement('button');
+      copyRelPath.type = 'button';
+      copyRelPath.textContent = 'Copy Relative Path';
+      copyRelPath.addEventListener('click', () => {
+        hideContextMenu();
+        post({ type: 'copyPath', repoRoot: target.repoRoot, path: target.path, relative: true });
+      });
+      contextMenu.appendChild(copyRelPath);
+    }
+
+    if (unversionedGroup && targets.length > 0) {
+      const ignoreBtn = document.createElement('button');
+      ignoreBtn.type = 'button';
+      ignoreBtn.textContent = `Ignore File${countLabel}`;
+      ignoreBtn.addEventListener('click', () => {
+        hideContextMenu();
+        const byRepo = new Map();
+        for (const t of targets) {
+          if (!byRepo.has(t.repoRoot)) {
+            byRepo.set(t.repoRoot, []);
+          }
+          byRepo.get(t.repoRoot).push(t.path);
+        }
+        for (const [repoRoot, paths] of byRepo.entries()) {
+          post({ type: 'ignoreFiles', repoRoot, paths });
+        }
+      });
+      contextMenu.appendChild(ignoreBtn);
+    }
+
     if (!ignoredGroup) {
       const rollback = document.createElement('button');
       rollback.type = 'button';
@@ -3380,7 +3426,8 @@
       messageEl.focus();
       return null;
     }
-    if (!totalIncludableCount()) {
+    const isAmend = !!(amendCheckbox && amendCheckbox.checked);
+    if (!isAmend && !totalIncludableCount()) {
       showFormError('Select files to include in the commit.');
       return null;
     }
@@ -3389,36 +3436,66 @@
   }
 
   function hasCommitCandidates() {
-    return totalIncludableCount() > 0;
+    return totalIncludableCount() > 0 || !!(amendCheckbox && amendCheckbox.checked);
   }
 
   function closeRollbackModal() {
     rollbackModal.classList.add('hidden');
+    if (rollbackFileList) {
+      rollbackFileList.innerHTML = '';
+      rollbackFileList.classList.add('hidden');
+    }
     pendingRollback = null;
   }
 
   function openRollbackModal(payload) {
     pendingRollback = payload;
+    if (rollbackFileList) {
+      rollbackFileList.innerHTML = '';
+    }
     if (payload.batch) {
       if (payload.allUntracked) {
         rollbackTitle.textContent = 'Delete Files';
-        rollbackSummary.textContent = `Will delete ${payload.paths.length} unversioned files. This cannot be undone.`;
+        rollbackSummary.textContent = `Select unversioned files to delete (${payload.paths.length} total). This cannot be undone.`;
       } else if (payload.paths.every((p) => p.staged)) {
         rollbackTitle.textContent = 'Unstage Files';
-        rollbackSummary.textContent = `Will unstage ${payload.paths.length} files (one step back). Staged new files return to Unversioned.`;
+        rollbackSummary.textContent = `Select files to unstage (${payload.paths.length} total). Staged new files return to Unversioned.`;
       } else {
         rollbackTitle.textContent = 'Rollback Files';
-        rollbackSummary.textContent = `Will roll back ${payload.paths.length} files one step (unstage if staged, otherwise restore to Git HEAD).`;
+        rollbackSummary.textContent = `Select files to roll back (${payload.paths.length} total).`;
+      }
+      if (rollbackFileList && Array.isArray(payload.paths) && payload.paths.length > 0) {
+        rollbackFileList.classList.remove('hidden');
+        payload.paths.forEach((entry, idx) => {
+          const label = document.createElement('label');
+          label.className = 'update-all-repo-item';
+          const chk = document.createElement('input');
+          chk.type = 'checkbox';
+          chk.checked = true;
+          chk.setAttribute('data-idx', String(idx));
+          const meta = document.createElement('span');
+          meta.className = 'update-all-repo-meta';
+          const name = document.createElement('span');
+          name.className = 'update-all-repo-name';
+          name.textContent = entry.path;
+          meta.appendChild(name);
+          label.appendChild(chk);
+          label.appendChild(meta);
+          rollbackFileList.appendChild(label);
+        });
       }
     } else if (payload.isUntracked) {
       rollbackTitle.textContent = 'Delete File';
       rollbackSummary.textContent = `Will delete unversioned file "${payload.path}". This cannot be undone.`;
+      rollbackFileList?.classList.add('hidden');
     } else if (payload.staged) {
       rollbackTitle.textContent = 'Unstage File';
       rollbackSummary.textContent = `Will unstage "${payload.path}" (one step back). New files return to Unversioned; the file is not deleted.`;
+      rollbackFileList?.classList.add('hidden');
     } else {
       rollbackTitle.textContent = 'Rollback File';
       rollbackSummary.textContent = `Will restore "${payload.path}" to the version in Git (discarding local changes). This cannot be undone.`;
+      rollbackFileList?.classList.add('hidden');
     }
     rollbackModal.classList.remove('hidden');
     rollbackConfirmBtn.focus();
@@ -3437,11 +3514,12 @@
     if (!message) {
       return;
     }
+    const amend = !!(amendCheckbox && amendCheckbox.checked);
     const unversionedPaths = collectCheckedUnversionedPaths();
     const checkedChanges = collectCheckedChangesPaths();
     clearUnversionedChecks(unversionedPaths);
     cacheLastCommitMessage(message);
-    post({ type: 'commit', message, checkedChanges, unversionedPaths });
+    post({ type: 'commit', message, amend, checkedChanges, unversionedPaths });
   }
 
   function runCommitAndPush() {
@@ -3455,11 +3533,26 @@
     if (!message) {
       return;
     }
+    const amend = !!(amendCheckbox && amendCheckbox.checked);
     const unversionedPaths = collectCheckedUnversionedPaths();
     const checkedChanges = collectCheckedChangesPaths();
     clearUnversionedChecks(unversionedPaths);
     cacheLastCommitMessage(message);
-    post({ type: 'commitAndPush', message, checkedChanges, unversionedPaths });
+    post({ type: 'commitAndPush', message, amend, checkedChanges, unversionedPaths });
+  }
+
+  if (amendCheckbox) {
+    amendCheckbox.addEventListener('change', () => {
+      if (amendCheckbox.checked) {
+        draftBeforeAmend = messageEl.value;
+        const activeRoot =
+          (workspace && workspace.active && workspace.active.rootPath) || undefined;
+        post({ type: 'getLastCommitMessage', repoRoot: activeRoot });
+      } else {
+        messageEl.value = draftBeforeAmend;
+        saveMessageDraft();
+      }
+    });
   }
 
   commitBtn.addEventListener('click', () => {
@@ -4012,10 +4105,10 @@
     });
 
     commitLogToggle?.addEventListener('click', () => {
-      setCommitLogExpanded(!commitLogExpanded);
+      openUnifiedGitLog(true);
     });
     bindSectionHeaderToggle(commitLogPane?.querySelector('.commit-log-header'), () => {
-      setCommitLogExpanded(!commitLogExpanded);
+      openUnifiedGitLog(true);
     });
 
     commitLogRepo?.addEventListener('change', () => {
@@ -4026,8 +4119,9 @@
       focusCommitLogRepo(repoRoot, true);
     });
 
-    commitLogRefresh?.addEventListener('click', () => {
-      requestCommitLog(commitLogRepoRoot || activeRepoRoot(), { force: true });
+    commitLogRefresh?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openUnifiedGitLog(true);
     });
 
     // Event delegation: one set of listeners instead of 3×N per render.
@@ -4256,7 +4350,9 @@
     }
     const selections = collectUpdateAllSelections();
     const repoRoots = selections.filter((s) => s.checked).map((s) => s.rootPath);
-    post({ type: 'updateAllConfirm', repoRoots, selections });
+    const mode = updateAllModeSelect && updateAllModeSelect.value === 'rebase' ? 'rebase' : 'merge';
+    const autoStash = !!(updateAllAutoStashChk && updateAllAutoStashChk.checked);
+    post({ type: 'updateAllConfirm', repoRoots, selections, mode, autoStash });
   }
 
   function collectUpdateAllSelections() {
@@ -4329,6 +4425,13 @@
         : 'Press Ctrl+T again or click Pull to update the selected repositories. Checkmarks are remembered for next time.';
     }
 
+    if (updateAllModeSelect) {
+      updateAllModeSelect.value = payload && payload.mode === 'rebase' ? 'rebase' : 'merge';
+    }
+    if (updateAllAutoStashChk) {
+      updateAllAutoStashChk.checked = !!(payload && payload.autoStash);
+    }
+
     updateUpdateAllSummary(collectUpdateAllSelections());
     updateAllModal.classList.remove('hidden');
     updateAllConfirmBtn?.focus();
@@ -4351,9 +4454,24 @@
       return;
     }
     if (pendingRollback.batch) {
-      const { paths } = pendingRollback;
+      let selectedPaths = pendingRollback.paths;
+      if (rollbackFileList && !rollbackFileList.classList.contains('hidden')) {
+        const checkedIndexes = Array.from(
+          rollbackFileList.querySelectorAll('input[type="checkbox"][data-idx]')
+        )
+          .filter((chk) => chk.checked)
+          .map((chk) => Number(chk.getAttribute('data-idx')));
+        selectedPaths = checkedIndexes
+          .map((idx) => pendingRollback.paths[idx])
+          .filter(Boolean);
+        if (!selectedPaths.length) {
+          closeRollbackModal();
+          post({ type: 'rollbackCancel' });
+          return;
+        }
+      }
       closeRollbackModal();
-      post({ type: 'rollbackBatchConfirm', paths });
+      post({ type: 'rollbackBatchConfirm', paths: selectedPaths });
       return;
     }
     const { repoRoot, path, staged } = pendingRollback;
@@ -4556,10 +4674,23 @@
         closeUpdateAllModal(true);
         break;
       case 'clearMessage': {
+        if (amendCheckbox) {
+          amendCheckbox.checked = false;
+        }
+        draftBeforeAmend = '';
         messageEl.value = lastCommitMessage || '';
         messageDraft = messageEl.value;
         saveWebviewState({ messageDraft, lastCommitMessage });
         showFormError('');
+        break;
+      }
+      case 'lastCommitMessage': {
+        if (amendCheckbox && amendCheckbox.checked && msg.message) {
+          messageEl.value = msg.message;
+          setCommitFormExpanded(true);
+          saveMessageDraft();
+          messageEl.focus();
+        }
         break;
       }
       case 'focusMessage':

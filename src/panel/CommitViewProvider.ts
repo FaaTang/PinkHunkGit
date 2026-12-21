@@ -47,8 +47,11 @@ export class CommitViewProvider implements vscode.WebviewViewProvider {
 	private pendingFocusMessage = false;
 	private pendingExpandChanges = false;
 	private updateAllOpen = false;
-	private updateAllResolver?: (repoRoots: string[] | undefined) => void;
+	private updateAllResolver?: (
+		result: { repoRoots: string[]; mode: import('./messages').SyncMode; autoStash: boolean } | undefined
+	) => void;
 	private pendingUpdateAllRepos?: Array<{ rootPath: string; name: string; checked: boolean }>;
+	private readonly updateAllOptionsKey = 'pinkHunkGit.updateAll.options';
 	private fastPushConfirmOpen = false;
 	private fastPushCommitResolver?: (message: string | undefined) => void;
 	/** In-flight commit-log fetch keyed by normalized repo root (dedupe concurrent loads). */
@@ -63,7 +66,8 @@ export class CommitViewProvider implements vscode.WebviewViewProvider {
 		private readonly pushDialog: PushDialogProvider,
 		private readonly onInstallKeybindings: () => Promise<void>,
 		private readonly waitForGitInit: () => Promise<void>,
-		context: vscode.ExtensionContext
+		private readonly context: vscode.ExtensionContext,
+		private readonly onShowFileHistory?: (repoRoot: string, filePath: string) => Promise<void>
 	) {
 		this.fastPushSettings = new FastPushSettingsStore(context);
 		this.commitPrefixSettings = new CommitMessagePrefixSettingsStore(context);
@@ -129,9 +133,11 @@ export class CommitViewProvider implements vscode.WebviewViewProvider {
 	 */
 	async confirmUpdateAll(
 		repos: Array<{ rootPath: string; name: string }>
-	): Promise<string[] | undefined> {
+	): Promise<{ repoRoots: string[]; mode: import('./messages').SyncMode; autoStash: boolean } | undefined> {
 		this.resolveUpdateAll(undefined);
-		const confirmed = new Promise<string[] | undefined>((resolve) => {
+		const confirmed = new Promise<
+			{ repoRoots: string[]; mode: import('./messages').SyncMode; autoStash: boolean } | undefined
+		>((resolve) => {
 			this.updateAllResolver = resolve;
 		});
 		this.updateAllOpen = true;
@@ -141,22 +147,40 @@ export class CommitViewProvider implements vscode.WebviewViewProvider {
 		return confirmed;
 	}
 
+	private getSavedUpdateAllOptions(): { mode: import('./messages').SyncMode; autoStash: boolean } {
+		const saved = this.context.workspaceState.get<{
+			mode?: import('./messages').SyncMode;
+			autoStash?: boolean;
+		}>(this.updateAllOptionsKey);
+		return {
+			mode: saved?.mode === 'rebase' ? 'rebase' : 'merge',
+			autoStash: !!saved?.autoStash,
+		};
+	}
+
 	private tryShowUpdateAllDialog(): void {
 		if (!this.updateAllOpen || !this.pendingUpdateAllRepos || !this.view || !this.updateAllResolver) {
 			return;
 		}
+		const opts = this.getSavedUpdateAllOptions();
 		this.post({
 			type: 'showUpdateAllDialog',
-			payload: { repos: this.pendingUpdateAllRepos },
+			payload: {
+				repos: this.pendingUpdateAllRepos,
+				mode: opts.mode,
+				autoStash: opts.autoStash,
+			},
 		});
 	}
 
-	private resolveUpdateAll(repoRoots: string[] | undefined): void {
+	private resolveUpdateAll(
+		result: { repoRoots: string[]; mode: import('./messages').SyncMode; autoStash: boolean } | undefined
+	): void {
 		const resolve = this.updateAllResolver;
 		this.updateAllResolver = undefined;
 		this.updateAllOpen = false;
 		this.pendingUpdateAllRepos = undefined;
-		resolve?.(repoRoots);
+		resolve?.(result);
 	}
 
 	resolveWebviewView(
@@ -386,6 +410,7 @@ export class CommitViewProvider implements vscode.WebviewViewProvider {
 			);
 			const message = this.applyConfiguredCommitPrefix(generated);
 			this.post({ type: 'setMessage', message });
+			await this.reveal(false, false);
 		} catch (err) {
 			const message = await notifyGitError(err);
 			this.post({ type: 'error', message });
@@ -999,7 +1024,8 @@ export class CommitViewProvider implements vscode.WebviewViewProvider {
 						const committed = await this.git.commitSelection(
 							msg.message,
 							msg.checkedChanges ?? [],
-							msg.unversionedPaths
+							msg.unversionedPaths,
+							{ amend: !!msg.amend }
 						);
 						showTimedInfoMessage(formatCommittedMessage(committed));
 						this.post({ type: 'clearMessage' });
@@ -1010,7 +1036,8 @@ export class CommitViewProvider implements vscode.WebviewViewProvider {
 						const committed = await this.git.commitSelection(
 							msg.message,
 							msg.checkedChanges ?? [],
-							msg.unversionedPaths
+							msg.unversionedPaths,
+							{ amend: !!msg.amend }
 						);
 						showTimedInfoMessage(formatCommittedMessage(committed));
 						this.post({ type: 'clearMessage' });
@@ -1018,6 +1045,41 @@ export class CommitViewProvider implements vscode.WebviewViewProvider {
 							pendingPushRoots: committed.map((repo) => repo.rootPath),
 						});
 					});
+					break;
+				case 'getLastCommitMessage': {
+					const lastMsg = await this.git.getLastCommitMessage(msg.repoRoot);
+					this.post({ type: 'lastCommitMessage', message: lastMsg });
+					break;
+				}
+				case 'copyPath': {
+					const target = msg.relative
+						? msg.path.replace(/\\/g, '/')
+						: this.toFsPath(msg.repoRoot, msg.path);
+					await vscode.env.clipboard.writeText(target);
+					showTimedInfoMessage(`Copied: ${target}`);
+					break;
+				}
+				case 'showFileHistory':
+					if (this.onShowFileHistory) {
+						await this.onShowFileHistory(msg.repoRoot, msg.path);
+					}
+					break;
+				case 'openGitLog':
+					await vscode.commands.executeCommand(
+						'copyIdeaGitUi.openGitLog',
+						msg.repoRoot,
+						{ toggle: !!msg.toggle }
+					);
+					break;
+				case 'ignoreFiles':
+					await this.withBusy(async () => {
+						const added = await this.git.addPathsToGitignore(msg.repoRoot, msg.paths);
+						if (added > 0) {
+							showTimedInfoMessage(`Added ${added} path(s) to .gitignore.`);
+						} else {
+							showTimedInfoMessage('Selected path(s) are already in .gitignore.');
+						}
+					}, 'Updating .gitignore…');
 					break;
 				case 'openPushDialog':
 					await this.pushDialog.show(
@@ -1091,12 +1153,23 @@ export class CommitViewProvider implements vscode.WebviewViewProvider {
 				case 'generateCommitMessage':
 					await this.generateCommitMessage(msg.checkedChanges ?? [], msg.unversionedPaths);
 					break;
-				case 'updateAllConfirm':
+				case 'updateAllConfirm': {
 					if (msg.selections?.length) {
 						await this.updateAllSelection.setMany(msg.selections);
 					}
-					this.resolveUpdateAll(msg.repoRoots ?? []);
+					const mode = msg.mode === 'rebase' ? 'rebase' : 'merge';
+					const autoStash = !!msg.autoStash;
+					await this.context.workspaceState.update(this.updateAllOptionsKey, {
+						mode,
+						autoStash,
+					});
+					this.resolveUpdateAll({
+						repoRoots: msg.repoRoots ?? [],
+						mode,
+						autoStash,
+					});
 					break;
+				}
 				case 'updateAllCancel':
 					this.resolveUpdateAll(undefined);
 					break;
@@ -1346,7 +1419,7 @@ export class CommitViewProvider implements vscode.WebviewViewProvider {
         <div id="fileList" class="file-list"></div>
       </aside>
       <div id="commitForm" class="commit-form collapsed">
-        <div class="commit-form-header">
+        <div class="commit-form-header" title="Double-click to expand or collapse Commit Message">
           <button id="commitFormToggle" class="commit-form-toggle" type="button" title="Expand or collapse commit message" aria-expanded="false">▸</button>
           <span class="commit-form-title">Commit Message</span>
         </div>
@@ -1365,6 +1438,10 @@ export class CommitViewProvider implements vscode.WebviewViewProvider {
             </div>
           </div>
           <div id="formError" class="form-error hidden"></div>
+          <label class="amend-option" title="Amend the previous commit (reuses HEAD and updates its message/changes)">
+            <input id="amendCheckbox" type="checkbox" />
+            <span>Amend</span>
+          </label>
           <div class="commit-actions">
             <button id="commitBtn" class="primary" type="button" title="Commit (Ctrl+Enter)">Commit</button>
             <div id="commitPushSplit" class="commit-push-split">
@@ -1381,13 +1458,13 @@ export class CommitViewProvider implements vscode.WebviewViewProvider {
         </div>
       </div>
       <section id="commitLogPane" class="commit-log-pane collapsed">
-        <div class="commit-log-header">
-          <button id="commitLogToggle" class="commit-log-toggle" type="button" title="Expand or collapse commit log" aria-expanded="false">▸</button>
-          <span class="commit-log-title">Commit Log</span>
-          <select id="commitLogRepo" title="Repository for commit history" aria-label="Commit log repository"></select>
-          <button id="commitLogRefresh" type="button" title="Refresh commit log">↻</button>
+        <div class="commit-log-header" title="Open / Close Git Log (Alt+9)">
+          <button id="commitLogToggle" class="commit-log-toggle" type="button" title="Open / Close Git Log (Alt+9)" aria-expanded="false">↗</button>
+          <span class="commit-log-title" title="Double-click to open or close Git Log (Alt+9)">Git Log</span>
+          <select id="commitLogRepo" title="Repository for Git Log" aria-label="Git log repository"></select>
+          <button id="commitLogRefresh" class="hidden" type="button" title="Open / Close Git Log (Alt+9)">↗</button>
         </div>
-        <div id="commitLogList" class="commit-log-list"></div>
+        <div id="commitLogList" class="commit-log-list hidden"></div>
       </section>
     </div>
   </div>
@@ -1399,9 +1476,10 @@ export class CommitViewProvider implements vscode.WebviewViewProvider {
   <button id="commitLogTipCopy" class="commit-log-tip-copy hidden" type="button" title="Copy commit message" aria-label="Copy commit message">Copy</button>
 
   <div id="rollbackModal" class="modal hidden">
-    <div class="modal-card">
+    <div class="modal-card modal-card-wide">
       <h2 id="rollbackTitle">Rollback</h2>
       <p id="rollbackSummary"></p>
+      <div id="rollbackFileList" class="update-all-repo-list hidden" role="group" aria-label="Files to rollback"></div>
       <div class="modal-actions">
         <button id="rollbackCancel" type="button">Cancel</button>
         <button id="rollbackConfirm" class="danger" type="button">Rollback</button>
@@ -1436,6 +1514,19 @@ export class CommitViewProvider implements vscode.WebviewViewProvider {
       <h2>Update Repositories</h2>
       <p id="updateAllSummary">Select repositories to pull and update.</p>
       <div id="updateAllRepoList" class="update-all-repo-list" role="group" aria-label="Repositories"></div>
+      <div class="update-all-options">
+        <label class="update-all-opt-row">
+          <span>Update Type:</span>
+          <select id="updateAllModeSelect">
+            <option value="merge">Merge the incoming changes into the current branch</option>
+            <option value="rebase">Rebase the current branch on top of incoming changes</option>
+          </select>
+        </label>
+        <label class="update-all-opt-check">
+          <input id="updateAllAutoStashChk" type="checkbox" />
+          <span>Auto-stash local changes before pull</span>
+        </label>
+      </div>
       <p id="updateAllHint" class="update-all-hint">Press Ctrl+T again or click Pull to update the selected repositories. Checkmarks are remembered for next time.</p>
       <div class="modal-actions">
         <button id="updateAllCancel" type="button">Cancel</button>
@@ -1588,6 +1679,10 @@ function shouldRefreshAfterMessage(type: WebviewToHost['type']): boolean {
 		case 'updateAllSelectionChanged':
 		case 'installKeybindings':
 		case 'openGitExtension':
+		case 'getLastCommitMessage':
+		case 'copyPath':
+		case 'showFileHistory':
+		case 'openGitLog':
 			return false;
 		default:
 			return true;

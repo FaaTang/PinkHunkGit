@@ -37,6 +37,24 @@
         "icon": "$(repo-clone)"
       },
       {
+        "command": "copyIdeaGitUi.openBranches",
+        "title": "Branches...",
+        "category": "Pink Hunk Git",
+        "icon": "$(git-branch)"
+      },
+      {
+        "command": "copyIdeaGitUi.openConflicts",
+        "title": "Resolve Conflicts...",
+        "category": "Pink Hunk Git",
+        "icon": "$(warning)"
+      },
+      {
+        "command": "copyIdeaGitUi.openGitLog",
+        "title": "Open Git Log",
+        "category": "Pink Hunk Git",
+        "icon": "$(git-commit)"
+      },
+      {
         "command": "copyIdeaGitUi.updateAllRepositories",
         "title": "Update All Git Repositories",
         "category": "Pink Hunk Git",
@@ -115,6 +133,29 @@
           "type": "boolean",
           "default": true,
           "description": "When enabled, disables built-in Git autofetch and autorefresh in the current workspace so Pink Hunk Git is less likely to hit index.lock races. Keeps vscode.git enabled (required by this extension). While the Commit panel is visible, Pink Hunk Git status-refreshes the active repository about every 1.5 seconds (plus file watchers) to replace git.autorefresh. Also fetches each repository's upstream about every 3 minutes (same as git.autofetchPeriod default) so ahead/behind counts stay current, and watches .git HEAD/index/refs so commits from IDEA or other Git clients appear without a manual refresh."
+        },
+        "copyIdeaGitUi.forceSideBySideDiff": {
+          "type": "boolean",
+          "default": true,
+          "description": "When enabled, sets diffEditor.renderSideBySide to true and diffEditor.useInlineViewWhenSpaceIsLimited to false globally once on install so Diff views always open side-by-side (left/right) like IntelliJ IDEA even when sidebars narrow the editor. You can still toggle Inline View manually later."
+        },
+        "copyIdeaGitUi.ai.baseUrl": {
+          "type": "string",
+          "scope": "application",
+          "default": "",
+          "description": "Optional OpenAI-compatible API base URL (e.g. https://api.deepseek.com/v1 or https://api.openai.com/v1). When set with apiKey and model, AI commit messages are generated silently without switching sidebars. Syncs across devices with Settings Sync."
+        },
+        "copyIdeaGitUi.ai.apiKey": {
+          "type": "string",
+          "scope": "application",
+          "default": "",
+          "description": "API key for the OpenAI-compatible commit message endpoint. Stored in user settings so it syncs across devices with the same IDE account via Settings Sync."
+        },
+        "copyIdeaGitUi.ai.model": {
+          "type": "string",
+          "scope": "application",
+          "default": "",
+          "description": "Model name for the OpenAI-compatible commit message endpoint (e.g. deepseek-chat, gpt-4o-mini, gemini-2.0-flash). Syncs across devices with Settings Sync."
         }
       }
     },
@@ -122,6 +163,13 @@
       "activitybar": [
         {
           "id": "copyIdeaGitUi",
+          "title": "Pink Hunk Git",
+          "icon": "media/commit.svg"
+        }
+      ],
+      "panel": [
+        {
+          "id": "copyIdeaGitUiPanel",
           "title": "Pink Hunk Git",
           "icon": "media/commit.svg"
         }
@@ -136,24 +184,48 @@
           "icon": "media/commit.svg",
           "contextualTitle": "Pink Hunk Git"
         }
+      ],
+      "copyIdeaGitUiPanel": [
+        {
+          "type": "webview",
+          "id": "copyIdeaGitUi.gitLogView",
+          "name": "Git Log",
+          "icon": "media/commit.svg",
+          "contextualTitle": "Git Log"
+        }
       ]
     },
     "menus": {
       "view/title": [
         {
-          "command": "copyIdeaGitUi.openClone",
-          "when": "view == copyIdeaGitUi.commitView",
+          "command": "copyIdeaGitUi.openConflicts",
+          "when": "view == copyIdeaGitUi.commitView && copyIdeaGitUi.hasConflicts",
           "group": "navigation@0"
         },
         {
-          "command": "copyIdeaGitUi.updateAllRepositories",
+          "command": "copyIdeaGitUi.openBranches",
           "when": "view == copyIdeaGitUi.commitView",
           "group": "navigation@1"
         },
         {
-          "command": "copyIdeaGitUi.openExplorer",
+          "command": "copyIdeaGitUi.openGitLog",
           "when": "view == copyIdeaGitUi.commitView",
           "group": "navigation@2"
+        },
+        {
+          "command": "copyIdeaGitUi.openClone",
+          "when": "view == copyIdeaGitUi.commitView",
+          "group": "navigation@3"
+        },
+        {
+          "command": "copyIdeaGitUi.updateAllRepositories",
+          "when": "view == copyIdeaGitUi.commitView",
+          "group": "navigation@4"
+        },
+        {
+          "command": "copyIdeaGitUi.openExplorer",
+          "when": "view == copyIdeaGitUi.commitView",
+          "group": "navigation@5"
         }
       ]
     },
@@ -167,6 +239,16 @@
         "command": "copyIdeaGitUi.openPush",
         "key": "ctrl+shift+k",
         "mac": "cmd+shift+k"
+      },
+      {
+        "command": "copyIdeaGitUi.openBranches",
+        "key": "ctrl+shift+`",
+        "mac": "cmd+shift+`"
+      },
+      {
+        "command": "copyIdeaGitUi.openGitLog",
+        "key": "alt+9",
+        "mac": "cmd+9"
       },
       {
         "command": "copyIdeaGitUi.updateAllRepositories",
