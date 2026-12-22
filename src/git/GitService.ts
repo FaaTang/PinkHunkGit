@@ -3283,6 +3283,20 @@ export class GitService implements vscode.Disposable {
 	async syncWithUpstream(mode: SyncMode, repoRoot?: string): Promise<SyncResult> {
 		const repo = repoRoot ? this.requireRepoByRoot(repoRoot) : this.requireActiveRepo();
 		this.setActiveRepository(repo.rootUri.fsPath);
+		await repo.status().catch(() => undefined);
+		const existingConflicts = this.getConflictItems(repo);
+		if (existingConflicts.length) {
+			const activeMode = this.detectSyncMode(repo) ?? mode;
+			return {
+				status: 'conflict',
+				mode: activeMode,
+				conflicts: existingConflicts,
+				message:
+					activeMode === 'merge'
+						? 'Merge already has unresolved conflicts. Resolve them, then continue.'
+						: 'Rebase already has unresolved conflicts. Resolve them, then continue.',
+			};
+		}
 		this.requireUpstreamName(repo);
 
 		try {
@@ -3406,6 +3420,85 @@ export class GitService implements vscode.Disposable {
 
 		const doc = await vscode.workspace.openTextDocument(uri);
 		await vscode.window.showTextDocument(doc, { preview: false });
+	}
+
+	/**
+	 * Load conflict versions (working tree content + git stages :2: / :3:) for IDEA-style manual merge.
+	 */
+	async getConflictMergeData(
+		relativePath: string,
+		mode: SyncMode,
+		repoRoot?: string
+	): Promise<{
+		repoRoot: string;
+		repoName: string;
+		relativePath: string;
+		mode: SyncMode;
+		workingContent: string;
+		yoursContent: string;
+		theirsContent: string;
+		yoursLabel: string;
+		theirsLabel: string;
+	}> {
+		const repo = repoRoot ? this.requireRepoByRoot(repoRoot) : this.requireActiveRepo();
+		const root = repo.rootUri.fsPath;
+		const normalizedPath = relativePath.replace(/\\/g, '/');
+		const fsPath = path.join(root, relativePath);
+		const detectedMode = this.detectSyncMode(repo) ?? mode;
+
+		let workingContent = '';
+		try {
+			workingContent = await fs.readFile(fsPath, 'utf8');
+		} catch {
+			workingContent = '';
+		}
+
+		const readStage = async (stage: 1 | 2 | 3): Promise<string> => {
+			try {
+				const res = await this.execGit(root, ['show', `:${stage}:${normalizedPath}`]);
+				return res.stdout;
+			} catch {
+				return '';
+			}
+		};
+
+		// In rebase, git swaps ours/theirs: :3: is local commit (yours), :2: is upstream (theirs).
+		const [stage2, stage3] = await Promise.all([readStage(2), readStage(3)]);
+		const yoursContent = detectedMode === 'rebase' ? stage3 : stage2;
+		const theirsContent = detectedMode === 'rebase' ? stage2 : stage3;
+
+		return {
+			repoRoot: root,
+			repoName: this.repoDisplayName(root),
+			relativePath: normalizedPath,
+			mode: detectedMode,
+			workingContent,
+			yoursContent,
+			theirsContent,
+			yoursLabel: detectedMode === 'rebase' ? 'Yours (Local commit)' : 'Yours (Local)',
+			theirsLabel: detectedMode === 'rebase' ? 'Theirs (Upstream)' : 'Theirs (Remote)',
+		};
+	}
+
+	/**
+	 * Save manually merged content to disk and stage the file to mark the conflict resolved.
+	 */
+	async applyMergedContent(
+		relativePath: string,
+		content: string,
+		repoRoot?: string
+	): Promise<void> {
+		const repo = repoRoot ? this.requireRepoByRoot(repoRoot) : this.requireActiveRepo();
+		this.setActiveRepository(repo.rootUri.fsPath);
+		const root = repo.rootUri.fsPath;
+		const fsPath = path.join(root, relativePath);
+		await fs.mkdir(path.dirname(fsPath), { recursive: true });
+		await fs.writeFile(fsPath, content, 'utf8');
+		await this.runGitApi(repo, 'apply merged file', relativePath, async () => {
+			await this.execGit(root, ['add', '--', relativePath]);
+		});
+		await repo.status().catch(() => undefined);
+		this._onDidChange.fire();
 	}
 
 	/**
@@ -4669,7 +4762,11 @@ function isConflictError(err: unknown): boolean {
 		text.includes('conflict') ||
 		text.includes('you need to resolve') ||
 		text.includes('fix conflict') ||
-		text.includes('needs merge')
+		text.includes('needs merge') ||
+		text.includes('merge_head exists') ||
+		text.includes('have not concluded your merge') ||
+		text.includes('rebase in progress') ||
+		text.includes('unmerged')
 	);
 }
 

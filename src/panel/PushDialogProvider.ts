@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { notifyGitError } from '../git/gitOutput';
 import { GitService, PushRejectedError, isValidTagName } from '../git/GitService';
 import { showTimedInfoMessage } from '../ui/notify';
+import { MergeEditorPanel } from './MergeEditorPanel';
 import {
 	PushDialogPayload,
 	PushHostToWebview,
@@ -19,6 +20,8 @@ export class PushDialogProvider implements vscode.Disposable {
 	private pendingPushTags = false;
 	/** When true, remaining roots after conflict resolution resume via pushWithAutoMerge. */
 	private resumeAutoMerge = false;
+	/** When true, resumed pushWithAutoMerge keeps pulling each repo before pushing. */
+	private pendingPullBeforePush = false;
 	/**
 	 * Batch merge from Rejected (or after conflict Continue / blocker preview confirm):
 	 * keep merging remaining roots, then stop at Ask Push (do not auto-push).
@@ -26,6 +29,8 @@ export class PushDialogProvider implements vscode.Disposable {
 	private resumeBatchMerge = false;
 	/** Roots already merged (or skipped as up-to-date) in the current batch, awaiting Push. */
 	private batchMergePushRoots: string[] = [];
+	/** When true, conflict resolution came from manual Pull button (return to confirm view, do not auto-push). */
+	private pullOnlyConflict = false;
 	private pendingOpenNewTag = false;
 	private webviewReady = false;
 	private readyWaiters: Array<() => void> = [];
@@ -56,8 +61,10 @@ export class PushDialogProvider implements vscode.Disposable {
 		}
 		this.pendingOpenNewTag = !!options?.openNewTag;
 		this.resumeAutoMerge = false;
+		this.pendingPullBeforePush = false;
 		this.resumeBatchMerge = false;
 		this.batchMergePushRoots = [];
+		this.pullOnlyConflict = false;
 		this.dialogPhase = 'confirm';
 		this.conflictContext = undefined;
 		await this.git.refresh();
@@ -95,6 +102,7 @@ export class PushDialogProvider implements vscode.Disposable {
 				this.resumeAutoMerge = false;
 				this.resumeBatchMerge = false;
 				this.batchMergePushRoots = [];
+				this.pullOnlyConflict = false;
 				this.pendingOpenNewTag = false;
 				this.webviewReady = false;
 				this.conflictContext = undefined;
@@ -107,13 +115,19 @@ export class PushDialogProvider implements vscode.Disposable {
 	}
 
 	/**
-	 * Push selected repos with tags. On rejection, auto-merge; if merge conflicts,
-	 * open the existing conflict UI for manual resolution.
+	 * Push selected repos with tags. Optionally pull (merge) each repo before pushing.
+	 * On rejection, auto-merge; if merge conflicts, open the existing conflict UI for manual resolution.
 	 */
-	async pushWithAutoMerge(repoRoots: string[], options?: { pushTags?: boolean }): Promise<void> {
+	async pushWithAutoMerge(
+		repoRoots: string[],
+		options?: { pushTags?: boolean; pullBeforePush?: boolean }
+	): Promise<void> {
 		const pushTags = options?.pushTags !== false;
+		const pullBeforePush = !!options?.pullBeforePush;
 		this.pendingPushTags = pushTags;
 		this.resumeAutoMerge = true;
+		this.pendingPullBeforePush = pullBeforePush;
+		this.pullOnlyConflict = false;
 		const roots = repoRoots.length ? repoRoots : [undefined];
 		this.lockSelectionRoots(roots);
 
@@ -130,6 +144,31 @@ export class PushDialogProvider implements vscode.Disposable {
 			const label = snap?.name ?? 'repository';
 			const upstream = snap?.upstream;
 			const resolvedRoot = snap?.rootPath || root;
+
+			if (pullBeforePush && upstream) {
+				if (this.panel) {
+					this.post({ type: 'busy', busy: true, message: `Pulling ${label}…` });
+				}
+				let prePullResult: Awaited<ReturnType<GitService['syncWithUpstream']>>;
+				try {
+					prePullResult = await this.git.syncWithUpstream('merge', resolvedRoot);
+				} finally {
+					if (this.panel) {
+						this.post({ type: 'busy', busy: false });
+					}
+				}
+
+				if (prePullResult.status === 'conflict') {
+					await this.ensureOpen();
+					await this.handleSyncResult(prePullResult, resolvedRoot);
+					return;
+				}
+				if (prePullResult.status === 'failed') {
+					await this.ensureOpen();
+					this.postPushRejected(prePullResult.message, resolvedRoot);
+					return;
+				}
+			}
 
 			try {
 				await this.git.push(resolvedRoot, { pushTags });
@@ -180,6 +219,7 @@ export class PushDialogProvider implements vscode.Disposable {
 		}
 
 		this.resumeAutoMerge = false;
+		this.pendingPullBeforePush = false;
 		this.pendingPushRoots = undefined;
 		this.selectionRepoRoots = undefined;
 		if (this.panel) {
@@ -199,11 +239,13 @@ export class PushDialogProvider implements vscode.Disposable {
 		}
 		// Preserve resume flags; show() resets resumeAutoMerge for fresh confirm dialogs.
 		const resumeAutoMerge = this.resumeAutoMerge;
+		const pendingPullBeforePush = this.pendingPullBeforePush;
 		const pendingPushTags = this.pendingPushTags;
 		const pending = this.pendingPushRoots;
 		const selection = this.selectionRepoRoots;
 		await this.show({ pendingPushRoots: options?.pendingPushRoots ?? pending });
 		this.resumeAutoMerge = resumeAutoMerge;
+		this.pendingPullBeforePush = pendingPullBeforePush;
 		this.pendingPushTags = pendingPushTags;
 		if (selection?.length) {
 			this.selectionRepoRoots = selection;
@@ -254,8 +296,10 @@ export class PushDialogProvider implements vscode.Disposable {
 		this.applyPendingSelection = false;
 		this.pendingPushTags = false;
 		this.resumeAutoMerge = false;
+		this.pendingPullBeforePush = false;
 		this.resumeBatchMerge = false;
 		this.batchMergePushRoots = [];
+		this.pullOnlyConflict = false;
 		this.pendingOpenNewTag = false;
 		this.webviewReady = false;
 	}
@@ -343,6 +387,7 @@ export class PushDialogProvider implements vscode.Disposable {
 					this.resumeAutoMerge = false;
 					this.resumeBatchMerge = false;
 					this.batchMergePushRoots = [];
+					this.pullOnlyConflict = false;
 					if (remaining?.length) {
 						await this.show({ pendingPushRoots: remaining });
 					} else {
@@ -379,6 +424,13 @@ export class PushDialogProvider implements vscode.Disposable {
 						});
 					}
 					break;
+				case 'pull': {
+					this.lockSelectionRoots(msg.repoRoots);
+					await this.withBusy(async () => {
+						await this.runPullMany(msg.repoRoots);
+					}, 'Pulling…');
+					break;
+				}
 				case 'push': {
 					const tagsMode = msg.tagsMode ?? (msg.pushTags ? 'all' : 'none');
 					const forceWithLease = !!msg.forceWithLease;
@@ -430,6 +482,7 @@ export class PushDialogProvider implements vscode.Disposable {
 						this.resumeAutoMerge = false;
 						this.resumeBatchMerge = false;
 						this.batchMergePushRoots = [];
+						this.pullOnlyConflict = false;
 						if (remaining?.length) {
 							await this.show({ pendingPushRoots: remaining });
 						} else {
@@ -450,7 +503,15 @@ export class PushDialogProvider implements vscode.Disposable {
 							// ignore
 						}
 					}
-					await this.git.openConflictFile(msg.path, msg.repoRoot);
+					await MergeEditorPanel.open(this.extensionUri, this.git, {
+						relativePath: msg.path,
+						mode: this.conflictContext?.mode ?? 'merge',
+						repoRoot: msg.repoRoot ?? this.conflictContext?.repoRoot,
+						onApplied: async () => {
+							await this.git.refresh();
+							await this.refreshConflictState();
+						},
+					});
 					break;
 				case 'resolveConflict':
 					await this.withBusy(async () => {
@@ -489,6 +550,82 @@ export class PushDialogProvider implements vscode.Disposable {
 		}
 	}
 
+	private async runPullMany(repoRoots?: string[]): Promise<void> {
+		const roots: Array<string | undefined> =
+			repoRoots?.length
+				? repoRoots
+				: this.pendingPushRoots?.length
+					? [...this.pendingPushRoots]
+					: [undefined];
+		this.resumeAutoMerge = false;
+		this.pendingPullBeforePush = false;
+		this.resumeBatchMerge = false;
+		this.batchMergePushRoots = [];
+		this.pullOnlyConflict = false;
+		this.lockSelectionRoots(roots);
+
+		const succeeded: string[] = [];
+		const failed: Array<{ name: string; error: string }> = [];
+
+		for (let i = 0; i < roots.length; i++) {
+			const root = roots[i];
+			const workspace = this.git.getWorkspaceSnapshot();
+			const snap = root
+				? workspace.repositories.find((r) => this.sameRoot(r.rootPath, root))
+				: workspace.active;
+			const label = snap?.name ?? root ?? 'repository';
+			const resolvedRoot = snap?.rootPath || root;
+
+			this.post({
+				type: 'busy',
+				busy: true,
+				message:
+					roots.length > 1
+						? `Pulling ${label} (${i + 1}/${roots.length})…`
+						: `Pulling ${label}…`,
+			});
+
+			let result: Awaited<ReturnType<GitService['syncWithUpstream']>>;
+			try {
+				result = await this.git.syncWithUpstream('merge', resolvedRoot);
+			} catch (err) {
+				failed.push({
+					name: label,
+					error: err instanceof Error ? err.message : String(err),
+				});
+				continue;
+			}
+
+			if (result.status === 'conflict') {
+				this.pullOnlyConflict = true;
+				await this.handleSyncResult(result, resolvedRoot);
+				return;
+			}
+			if (result.status === 'failed') {
+				failed.push({ name: label, error: result.message });
+				continue;
+			}
+			succeeded.push(label);
+		}
+
+		await this.git.refresh();
+		await this.sendState();
+
+		if (succeeded.length && !failed.length) {
+			const msg =
+				succeeded.length === 1
+					? `Pulled ${succeeded[0]}.`
+					: `Pulled ${succeeded.length} repositories.`;
+			showTimedInfoMessage(msg);
+		} else if (failed.length) {
+			const detail = failed.map((f) => `${f.name}: ${f.error}`).join('\n');
+			const summary = succeeded.length
+				? `Pulled ${succeeded.length} repo(s); ${failed.length} failed.`
+				: `Pull failed for ${failed.length} repo(s).`;
+			this.post({ type: 'error', message: `${summary}\n${detail}` });
+		}
+	}
+
 	private async runPushMany(
 		repoRoots?: string[],
 		pushTags = false,
@@ -504,6 +641,7 @@ export class PushDialogProvider implements vscode.Disposable {
 		const resolvedTagsMode = tagsMode ?? (pushTags ? 'all' : 'none');
 		this.pendingPushTags = resolvedTagsMode !== 'none';
 		this.resumeAutoMerge = false;
+		this.pullOnlyConflict = false;
 		this.lockSelectionRoots(roots);
 
 		for (let i = 0; i < roots.length; i++) {
@@ -561,7 +699,10 @@ export class PushDialogProvider implements vscode.Disposable {
 		}
 
 		if (auto) {
-			await this.pushWithAutoMerge(remaining, { pushTags: tags });
+			await this.pushWithAutoMerge(remaining, {
+				pushTags: tags,
+				pullBeforePush: this.pendingPullBeforePush,
+			});
 			return;
 		}
 
@@ -937,6 +1078,7 @@ export class PushDialogProvider implements vscode.Disposable {
 		const rest = unique.slice(1);
 		this.pendingPushRoots = rest.length ? rest : undefined;
 		this.resumeAutoMerge = false;
+		this.pendingPullBeforePush = false;
 		this.resumeBatchMerge = false;
 		this.batchMergePushRoots = [];
 		this.conflictContext = undefined;
@@ -1003,6 +1145,16 @@ export class PushDialogProvider implements vscode.Disposable {
 		}
 
 		this.conflictContext = undefined;
+
+		// Manual Pull button conflict resolved: return to confirm dialog without auto-pushing.
+		if (this.pullOnlyConflict && result.mode === 'merge') {
+			this.pullOnlyConflict = false;
+			this.dialogPhase = 'confirm';
+			await this.git.refresh();
+			await this.sendState();
+			showTimedInfoMessage(`Pulled ${ctx.repoName}.`);
+			return;
+		}
 
 		// Batch merge path: record this root, then merge remaining siblings before Ask Push.
 		if (this.resumeBatchMerge && result.mode === 'merge') {
@@ -1141,6 +1293,7 @@ export class PushDialogProvider implements vscode.Disposable {
           <button id="abortBtn" class="danger hidden" type="button">Abort</button>
           <button id="continueBtn" class="primary hidden" type="button">Continue</button>
           <button id="laterBtn" class="hidden" type="button">Later</button>
+          <button id="pullBtn" type="button" title="Pull latest changes for selected repositories before pushing">Pull</button>
           <button id="pushBtn" class="primary" type="button">Push</button>
           <button id="cancelBtn" type="button">Cancel</button>
         </div>

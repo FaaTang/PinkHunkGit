@@ -29,6 +29,7 @@
   const footerLeft = document.getElementById('footerLeft');
   const newTagBtn = document.getElementById('newTagBtn');
   const cancelBtn = document.getElementById('cancelBtn');
+  const pullBtn = document.getElementById('pullBtn');
   const pushBtn = document.getElementById('pushBtn');
   const mergeBtn = document.getElementById('mergeBtn');
   const rebaseBtn = document.getElementById('rebaseBtn');
@@ -73,7 +74,7 @@
 
   function setBusy(busy, message) {
     document.body.classList.toggle('busy', !!busy);
-    [cancelBtn, pushBtn, mergeBtn, rebaseBtn, abortBtn, continueBtn, laterBtn, newTagBtn, newTagCancelBtn, newTagConfirmBtn, closeBtn].forEach((btn) => {
+    [cancelBtn, pullBtn, pushBtn, mergeBtn, rebaseBtn, abortBtn, continueBtn, laterBtn, newTagBtn, newTagCancelBtn, newTagConfirmBtn, closeBtn].forEach((btn) => {
       if (btn) {
         btn.disabled = !!busy;
       }
@@ -129,6 +130,7 @@
   function setFooterActions(visibleIds) {
     const buttons = {
       cancelBtn,
+      pullBtn,
       pushBtn,
       mergeBtn,
       rebaseBtn,
@@ -1249,7 +1251,7 @@
     autoSelectFirstCommit();
     applyPushTagsPreference();
     setTagsVisible(true);
-    setFooterActions(['cancelBtn', 'pushBtn']);
+    setFooterActions(['cancelBtn', 'pullBtn', 'pushBtn']);
     if (data.busy) {
       setBusy(true);
     }
@@ -1617,6 +1619,16 @@
       if (e.target === newTagModal) {
         closeNewTagModal();
       }
+    });
+  }
+  if (pullBtn) {
+    pullBtn.addEventListener('click', () => {
+      const roots = getCheckedRepoRoots();
+      if (!roots.length) {
+        showFooterError('Select at least one branch to pull.');
+        return;
+      }
+      post({ type: 'pull', repoRoots: roots });
     });
   }
   pushBtn.addEventListener('click', () => {

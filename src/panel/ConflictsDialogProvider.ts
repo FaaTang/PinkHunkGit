@@ -4,6 +4,7 @@ import { ConflictOperation, ConflictService, operationDisplayLabel } from '../gi
 import { notifyGitError } from '../git/gitOutput';
 import { GitService } from '../git/GitService';
 import { showTimedInfoMessage } from '../ui/notify';
+import { MergeEditorPanel } from './MergeEditorPanel';
 import {
 	ConflictsDialogPayload,
 	ConflictsHostToWebview,
@@ -167,10 +168,21 @@ export class ConflictsDialogProvider implements vscode.Disposable {
 				case 'acceptTheirs':
 					await this.handleResolveSide(msg.repoRoot, msg.paths, 'theirs');
 					break;
-				case 'openMerge':
+				case 'openMerge': {
 					this.lastErrorMessage = undefined;
-					await this.conflictService.openVisualMergeEditor(msg.repoRoot, msg.path);
+					const repos = await this.conflictService.getAllConflictStates();
+					const target = repos.find((r) => samePath(r.repoRoot, msg.repoRoot));
+					const mergeMode = target?.operation === 'rebase' ? 'rebase' : 'merge';
+					await MergeEditorPanel.open(this.extensionUri, this.git, {
+						relativePath: msg.path,
+						mode: mergeMode,
+						repoRoot: msg.repoRoot,
+						onApplied: async () => {
+							await this.sendState();
+						},
+					});
 					break;
+				}
 				case 'openExternalMerge':
 					await this.withBusy(async () => {
 						await this.conflictService.openExternalMergeTool(msg.repoRoot, msg.path);

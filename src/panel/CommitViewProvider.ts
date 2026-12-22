@@ -364,7 +364,7 @@ export class CommitViewProvider implements vscode.WebviewViewProvider {
 				steps.push('Auto-bump remote v* tag');
 			}
 			if (settings.autoPush) {
-				steps.push('Push (auto-merge on reject)');
+				steps.push('Pull latest & Push (auto-merge on reject)');
 			} else {
 				steps.push('Open Push dialog');
 			}
@@ -583,8 +583,11 @@ export class CommitViewProvider implements vscode.WebviewViewProvider {
 		}
 
 		if (settings.autoPush) {
-			report('Pushing…');
-			await this.pushDialog.pushWithAutoMerge(roots, { pushTags: createdTags });
+			report('Pulling & pushing…');
+			await this.pushDialog.pushWithAutoMerge(roots, {
+				pushTags: createdTags,
+				pullBeforePush: true,
+			});
 			completeStep();
 			return;
 		}

@@ -121,6 +121,7 @@ export type PushTagsMode = 'none' | 'all' | 'current';
 export type PushWebviewToHost =
 	| { type: 'ready' }
 	| { type: 'cancel' }
+	| { type: 'pull'; repoRoots: string[] }
 	| { type: 'push'; repoRoots: string[]; pushTags?: boolean; tagsMode?: PushTagsMode; forceWithLease?: boolean }
 	| { type: 'pushSyncPreview'; mode: SyncMode; repoRoot?: string }
 	| { type: 'pushSyncConfirm'; mode: SyncMode; repoRoot?: string }
