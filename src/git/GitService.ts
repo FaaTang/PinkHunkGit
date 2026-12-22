@@ -3455,7 +3455,7 @@ export class GitService implements vscode.Disposable {
 
 		const readStage = async (stage: 1 | 2 | 3): Promise<string> => {
 			try {
-				const res = await this.execGit(root, ['show', `:${stage}:${normalizedPath}`]);
+				const res = await this.execGitCommand(root, ['show', `:${stage}:${normalizedPath}`]);
 				return res.stdout;
 			} catch {
 				return '';
